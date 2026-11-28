@@ -18,7 +18,7 @@ const { findOnAbsolutePath, getPackageVersion, loadConfig, resolveCodexInvocatio
 const { detectRateLimit, validatePromptNoResetCard } = await fromDist("guards.js");
 const { CodexEventAccumulator } = await fromDist("jsonl.js");
 const { captureGitSnapshot, collectGitSummary, findGitRoot } = await fromDist("git.js");
-const { CodexChild } = await fromDist("process.js");
+const { CodexChild, stopPosixGroup } = await fromDist("process.js");
 const { buildCodexArgs, buildCodexQueueArgs, CodexTaskManager } = await fromDist("runner.js");
 const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
 
@@ -510,6 +510,45 @@ test("leaked descendant stdio pipes settle within bounded time instead of hangin
   }
   assert.equal(leaked.status, "completed", leaked.error);
   assert.ok(Date.now() - start < 5000, `Expected bounded completion, took ${Date.now() - start}ms`);
+});
+
+test("stopPosixGroup handles macOS EPERM by checking live members and signaling surviving PIDs", async () => {
+  const err = (code) => Object.assign(new Error(`kill ${code}`), { code });
+
+  // 1. EPERM on probe when all non-zombie members are already gone should succeed cleanly.
+  await stopPosixGroup(4242, {
+    kill: (_target, signal) => {
+      if (signal === 0) throw err("EPERM");
+    },
+    findLiveGroupPids: async () => [],
+    wait: async () => {},
+  });
+
+  // 2. EPERM on SIGKILL with a live member signals that member PID directly and succeeds once gone.
+  const calls = [];
+  let memberAlive = true;
+  await stopPosixGroup(5252, {
+    kill: (target, signal) => {
+      calls.push([target, signal]);
+      if (target === -5252 && (signal === "SIGKILL" || signal === 0)) throw err("EPERM");
+      if (target === 5253 && signal === "SIGKILL") memberAlive = false;
+    },
+    findLiveGroupPids: async () => (memberAlive ? [5253] : []),
+    wait: async () => {},
+  });
+  assert.deepEqual(calls.filter(([target, signal]) => target === 5253 && signal === "SIGKILL").length, 1);
+
+  // 3. Persistent non-zombie group member after retries throws an exit error.
+  await assert.rejects(
+    stopPosixGroup(6262, {
+      kill: (target) => {
+        if (target === -6262) throw err("EPERM");
+      },
+      findLiveGroupPids: async () => [6263],
+      wait: async () => {},
+    }),
+    /did not exit/
+  );
 });
 
 function git(dir, ...args) {

@@ -104,32 +104,78 @@ export class CodexChild {
   }
 }
 
-async function stopPosixGroup(pid: number): Promise<void> {
-  function send(signal: NodeJS.Signals | 0): boolean {
+export interface StopPosixGroupDeps {
+  kill?: (target: number, signal: NodeJS.Signals | 0) => void;
+  findLiveGroupPids?: (pgid: number) => Promise<number[]>;
+  wait?: (ms: number) => Promise<void>;
+}
+
+async function findLivePosixGroupPids(pgid: number): Promise<number[]> {
+  // A reparented zombie can retain the process group ID until its new parent reaps it.
+  const { stdout } = await execFileAsync("ps", ["-axo", "pid=,pgid=,stat="], { timeout: 3000 });
+  const live: number[] = [];
+  for (const line of stdout.split("\n")) {
+    const [rawPid, rawGroup, state] = line.trim().split(/\s+/);
+    const memberPid = Number(rawPid);
+    const group = Number(rawGroup);
+    if (Number.isInteger(memberPid) && memberPid > 0 && group === pgid && !state?.startsWith("Z")) {
+      live.push(memberPid);
+    }
+  }
+  return live;
+}
+
+export async function stopPosixGroup(pid: number, deps: StopPosixGroupDeps = {}): Promise<void> {
+  const kill = deps.kill ?? ((target: number, signal: NodeJS.Signals | 0) => {
+    process.kill(target, signal);
+  });
+  const findLiveGroupPids = deps.findLiveGroupPids ?? findLivePosixGroupPids;
+  const wait = deps.wait ?? ((ms: number) => sleep(ms));
+
+  function send(target: number, signal: NodeJS.Signals | 0): "sent" | "gone" | "eperm" {
     try {
-      process.kill(-pid, signal);
-      return true;
+      kill(target, signal);
+      return "sent";
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ESRCH") return "gone";
+      // macOS/Darwin can return EPERM for kill(-pgid, ...) while group members are exiting/zombied.
+      if (code === "EPERM") return "eperm";
       throw error;
     }
   }
 
-  if (!send("SIGTERM")) return;
-  await sleep(300);
-  if (!send("SIGKILL")) return;
-  for (let attempt = 0; attempt < 20; attempt++) {
-    if (!send(0)) return;
-    await sleep(50);
+  async function signalGroupOrMembers(signal: NodeJS.Signals): Promise<boolean> {
+    const outcome = send(-pid, signal);
+    if (outcome === "sent") return true;
+    if (outcome === "gone") return false;
+    const live = await findLiveGroupPids(pid);
+    if (live.length === 0) return false;
+    for (const memberPid of live) {
+      send(memberPid, signal);
+    }
+    return true;
   }
 
-  // A reparented zombie can retain the process group ID until its new parent reaps it.
-  const { stdout } = await execFileAsync("ps", ["-axo", "pgid=,stat="], { timeout: 3000 });
-  const alive = stdout.split("\n").some((line) => {
-    const [group, state] = line.trim().split(/\s+/);
-    return Number(group) === pid && !state?.startsWith("Z");
-  });
-  if (alive) throw new Error(`Codex process group ${pid} did not exit`);
+  if (!(await signalGroupOrMembers("SIGTERM"))) return;
+  await wait(300);
+  if (!(await signalGroupOrMembers("SIGKILL"))) return;
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const probe = send(-pid, 0);
+    if (probe === "gone") return;
+    if (probe === "eperm") {
+      const live = await findLiveGroupPids(pid);
+      if (live.length === 0) return;
+      for (const memberPid of live) {
+        send(memberPid, "SIGKILL");
+      }
+    }
+    await wait(50);
+  }
+
+  if ((await findLiveGroupPids(pid)).length > 0) {
+    throw new Error(`Codex process group ${pid} did not exit`);
+  }
 }
 
 async function stopWindowsTree(pid: number, spawnedAtMs: number): Promise<void> {
