@@ -1,0 +1,639 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
+import fs from "node:fs";
+import { once } from "node:events";
+import { createRequire, syncBuiltinESMExports } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath, pathToFileURL } from "node:url";
+
+const project = path.resolve(
+  process.env.AGENT_CODEXCLI_PROJECT ?? fileURLToPath(new URL("..", import.meta.url))
+);
+const fromDist = (file) => import(pathToFileURL(path.join(project, "dist", file)));
+const { findOnAbsolutePath, getPackageVersion, loadConfig, resolveCodexInvocation, resolveGitExecutable } = await fromDist("config.js");
+const { detectRateLimit, validatePromptNoResetCard } = await fromDist("guards.js");
+const { CodexEventAccumulator } = await fromDist("jsonl.js");
+const { captureGitSnapshot, collectGitSummary, findGitRoot } = await fromDist("git.js");
+const { CodexChild } = await fromDist("process.js");
+const { buildCodexArgs, buildCodexQueueArgs, CodexTaskManager } = await fromDist("runner.js");
+const fake = fileURLToPath(new URL("./fake-codex.mjs", import.meta.url));
+
+const cleanups = new WeakMap();
+
+function cleanup(t, action) {
+  if (!cleanups.has(t)) {
+    const actions = [];
+    cleanups.set(t, actions);
+    t.after(async () => {
+      const failures = [];
+      for (const run of actions.reverse()) {
+        try { await run(); } catch (error) { failures.push(error); }
+      }
+      if (failures.length) throw new AggregateError(failures, failures.map(String).join("\n"));
+    });
+  }
+  cleanups.get(t).push(action);
+}
+
+function scratch(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-codexcli-regression-"));
+  cleanup(t, () => fs.rmSync(dir, { recursive: true, force: true, maxRetries: 5 }));
+  return dir;
+}
+
+function manager(t, envOverrides = {}, invocation = { command: process.execPath, prefixArgs: [fake] }) {
+  const dir = scratch(t);
+  const logDir = path.join(dir, "log");
+  const tasks = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir, ...envOverrides }), invocation);
+  cleanup(t, () => tasks.shutdownAll());
+  return { tasks, dir, logDir, run: (prompt, options = {}) => tasks.run({
+    prompt, cwd: dir, sandbox: "read-only", waitSeconds: 12, ...options,
+  }) };
+}
+
+async function until(fn, timeout = 10000) {
+  const end = Date.now() + timeout;
+  do {
+    const result = fn();
+    if (result) return result;
+    await sleep(30);
+  } while (Date.now() < end);
+  assert.fail("condition did not become true before timeout");
+}
+
+function assertExited(pid) {
+  if (process.platform !== "win32") {
+    try {
+      const status = execFileSync("ps", ["-p", String(pid), "-o", "stat="], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+      if (status.trim().startsWith("Z")) return;
+    } catch (error) {
+      if (error.status !== 1) throw error;
+    }
+  }
+  assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+}
+
+function assertTreeExited(output) {
+  const pids = /root:(\d+) leaf:(\d+)/.exec(output);
+  assert.ok(pids, output);
+  assertExited(Number(pids[1]));
+  assertExited(Number(pids[2]));
+}
+
+test("configuration separates initial and poll defaults, inherits model settings, uses private log dir, and clamps overrides", () => {
+  const defaults = loadConfig({});
+  assert.equal(defaults.defaultModel, undefined);
+  assert.equal(defaults.defaultReasoningEffort, undefined);
+  assert.equal(defaults.defaultSandbox, "workspace-write");
+  assert.equal(defaults.disableResetCardGuard, false);
+  assert.equal(defaults.defaultWaitSeconds, 300);
+  assert.equal(defaults.defaultPollWaitSeconds, 180);
+  assert.equal(defaults.maxConcurrentTasks, 8);
+  assert.equal(defaults.maxLogFiles, 100);
+  assert.equal(defaults.logDir.endsWith(path.join("agent-codexcli", "logs")), true);
+  assert.notEqual(defaults.logDir, path.join(project, "logs"));
+
+  const overrides = loadConfig({
+    CODEX_DEFAULT_MODEL: "  gpt-5.4  ",
+    CODEX_DEFAULT_REASONING_EFFORT: " high ",
+    CODEX_DEFAULT_SANDBOX: "danger-full-access",
+    CODEX_DISABLE_RESET_CARD_GUARD: "1",
+    CODEX_DEFAULT_WAIT_SECONDS: "-2",
+    CODEX_DEFAULT_POLL_WAIT_SECONDS: "999",
+    CODEX_MAX_CONCURRENT_TASKS: "0",
+    CODEX_MAX_LOG_FILES: "25",
+  });
+  assert.equal(overrides.defaultModel, "gpt-5.4");
+  assert.equal(overrides.defaultReasoningEffort, "high");
+  assert.equal(overrides.defaultSandbox, "danger-full-access");
+  assert.equal(overrides.disableResetCardGuard, true);
+  assert.equal(overrides.defaultWaitSeconds, 0);
+  assert.equal(overrides.defaultPollWaitSeconds, 600);
+  assert.equal(overrides.maxConcurrentTasks, 1);
+  assert.equal(overrides.maxLogFiles, 25);
+  assert.equal(loadConfig({ CODEX_DEFAULT_SANDBOX: "invalid" }).defaultSandbox, "workspace-write");
+  assert.equal(loadConfig({ CODEX_DISABLE_RESET_CARD_GUARD: "true" }).disableResetCardGuard, true);
+});
+
+test("launch and poll use their distinct configured budgets when wait_seconds is omitted", async (t) => {
+  const dir = scratch(t);
+  const taskManager = new CodexTaskManager(loadConfig({
+    CODEX_LOG_DIR: path.join(dir, "logs"),
+    CODEX_DEFAULT_WAIT_SECONDS: "0",
+    CODEX_DEFAULT_POLL_WAIT_SECONDS: "1",
+  }), { command: process.execPath, prefixArgs: [fake] });
+  cleanup(t, () => taskManager.shutdownAll());
+  const task = await taskManager.run({ cwd: dir, sandbox: "read-only", prompt: "LONG" });
+  assert.equal(task.status, "running");
+  const before = Date.now();
+  assert.equal((await taskManager.waitForTask(task.task_id)).status, "running");
+  assert.ok(Date.now() - before >= 900);
+});
+
+test("executable discovery ignores relative PATH entries and resolves Windows npm shim targets", (t) => {
+  const relDir = scratch(t);
+  const relFakeBin = path.join(relDir, process.platform === "win32" ? "git.exe" : "git");
+  fs.writeFileSync(relFakeBin, "", { mode: 0o755 });
+  const prevCwd = process.cwd();
+  try {
+    process.chdir(relDir);
+    assert.deepEqual(findOnAbsolutePath([path.basename(relFakeBin)], { PATH: `.${path.delimiter}relative/bin` }), []);
+    assert.equal(resolveGitExecutable({ PATH: `.${path.delimiter}relative/bin` }), undefined);
+    assert.throws(
+      () => resolveCodexInvocation(loadConfig({ CODEX_CLI_PATH: path.basename(relFakeBin) }), { PATH: `.${path.delimiter}relative` }),
+      /absolute PATH/
+    );
+  } finally {
+    process.chdir(prevCwd);
+  }
+
+  if (process.platform !== "win32") {
+    assert.deepEqual(resolveCodexInvocation(loadConfig({}), { PATH: "" }), { command: "codex", prefixArgs: [] });
+    assert.deepEqual(resolveCodexInvocation(loadConfig({ CODEX_CLI_PATH: fake })),
+      { command: process.execPath, prefixArgs: [fake] });
+    return;
+  }
+
+  const dir = scratch(t);
+  const bin = path.join(dir, "npm", "codex.cmd");
+  const arch = (process.env.PROCESSOR_ARCHITEW6432 || process.env.PROCESSOR_ARCHITECTURE)?.toLowerCase() === "arm64" ||
+    process.arch === "arm64" ? "arm64" : "x64";
+  const triple = arch === "arm64" ? "aarch64-pc-windows-msvc" : "x86_64-pc-windows-msvc";
+  const codex = path.join(dir, "npm", "node_modules", "@openai", "codex");
+  const js = path.join(codex, "bin", "codex.js");
+  const exe = path.join(codex, "node_modules", "@openai", `codex-win32-${arch}`, "vendor", triple, "bin", "codex.exe");
+  fs.mkdirSync(path.dirname(exe), { recursive: true });
+  fs.mkdirSync(path.dirname(js), { recursive: true });
+  fs.writeFileSync(exe, "");
+  fs.writeFileSync(js, "");
+  const explicit = loadConfig({ CODEX_CLI_PATH: bin });
+  assert.deepEqual(resolveCodexInvocation(explicit), { command: exe, prefixArgs: [] });
+  fs.writeFileSync(bin, "");
+  assert.deepEqual(
+    resolveCodexInvocation(loadConfig({ CODEX_CLI_PATH: "codex.cmd" }), { PATH: `${path.dirname(bin)}${path.delimiter}${process.env.PATH}` }),
+    { command: exe, prefixArgs: [] }
+  );
+  assert.deepEqual(resolveCodexInvocation(loadConfig({}), { APPDATA: dir, PATH: "" }), { command: exe, prefixArgs: [] });
+  fs.unlinkSync(exe);
+  assert.deepEqual(resolveCodexInvocation(explicit), { command: process.execPath, prefixArgs: [js] });
+  fs.unlinkSync(js);
+  assert.throws(() => resolveCodexInvocation(explicit), /Cannot resolve Codex/);
+});
+
+test("CLI arguments protect queue values, preserve resume permissions, set review_model on override, and inherit model config", () => {
+  const common = { cwd: project, sandbox: "read-only", model: "mock", reasoningEffort: "high", lastMessagePath: "output.txt" };
+  const resume = { ...common, mode: "resume", sessionId: "thread" };
+  assert.deepEqual(buildCodexArgs(resume).args.slice(0, 4), ["exec", "-C", project, "resume"]);
+  assert.equal(buildCodexArgs({ mode: "resume", cwd: project, sessionId: "thread", lastMessagePath: "output.txt" }).args.some((arg) => arg.includes("sandbox_mode")), false);
+  assert.throws(() => buildCodexArgs({ ...resume, worktree: true }), /worktree/);
+  assert.throws(() => buildCodexArgs({ ...resume, images: ["one,two.png"] }), /commas/);
+
+  const review = { ...common, mode: "review" };
+  assert.throws(() => buildCodexArgs({ ...review, worktree: true }), /worktree/);
+  assert.throws(() => buildCodexArgs({ ...review, base: "main", uncommitted: true }), /only one/);
+  assert.throws(() => buildCodexArgs({ ...review, commit: "abcdef", prompt: "Inspect" }), /only one/);
+  assert.throws(() => buildCodexArgs({ ...review, model: "bad\0model" }), /NUL/);
+  const reviewArgs = buildCodexArgs(review).args;
+  assert.ok(reviewArgs.includes("--uncommitted"));
+  assert.ok(reviewArgs.includes('review_model="mock"'));
+  assert.equal(buildCodexArgs({ mode: "review", cwd: project, sandbox: "read-only", lastMessagePath: "output.txt" }).args.some((arg) => arg.includes("review_model")), false);
+
+  assert.deepEqual(buildCodexQueueArgs({ sessionId: "-thread", message: "-follow up", cwd: project }).slice(0, 3),
+    ["queue", "--thread=-thread", "--message=-follow up"]);
+
+  const inherited = buildCodexArgs({
+    mode: "exec",
+    cwd: project,
+    sandbox: "workspace-write",
+    lastMessagePath: "output.txt",
+    prompt: "FAST",
+  });
+  assert.equal(inherited.args.some((arg) => arg.startsWith("--model")), false);
+  assert.equal(inherited.args.some((arg) => arg.includes("model_reasoning_effort")), false);
+  assert.equal(inherited.args.includes("workspace-write"), true);
+});
+
+test("quota detection catches structured quota codes, ignores telemetry, and preserves warnings separation", () => {
+  const warning = "Codex is ignoring 2 unrecognized configuration settings.";
+  assert.equal(detectRateLimit("WARN rate-limit telemetry is disabled").matched, false);
+  assert.equal(detectRateLimit(warning).matched, false);
+  assert.equal(detectRateLimit(`${warning}\nHTTP 429`).matched, true);
+  assert.equal(detectRateLimit(`${warning} usage_limit_reached`).matched, true);
+  assert.equal(detectRateLimit("provider_limit", ["provider_limit"]).matched, true);
+  const accumulator = new CodexEventAccumulator();
+  assert.equal(accumulator.feedLine(JSON.stringify({ type: "error", message: warning })).rateLimited, false);
+  assert.equal(accumulator.errors.length, 0);
+  assert.equal(accumulator.feedLine(JSON.stringify({ type: "error", message: `${warning} HTTP 429` })).rateLimited, true);
+  assert.equal(accumulator.errors.length, 1);
+  assert.equal(
+    accumulator.feedLine(JSON.stringify({ type: "turn.failed", error: { code: "insufficient_quota", message: "Request failed" } })).rateLimited,
+    true
+  );
+});
+
+test("reset-card filter recognizes Traditional Chinese and permits explicit negation", () => {
+  for (const blocked of ["Run /usage", "請點擊使用重置", "請兌換配額重設卡", "Redeem a quota reset card",
+    "Do not run /usage. Then click the reset card."]) {
+    assert.equal(validatePromptNoResetCard(blocked).allowed, false, blocked);
+  }
+  for (const allowed of ["Do not run /usage", "Never redeem a reset card", "請勿點擊使用重置",
+    "Read docs/usage.md, check memory usage, and inspect git reset."]) {
+    assert.equal(validatePromptNoResetCard(allowed).allowed, true, allowed);
+  }
+});
+
+test("manager defaults, resume permission preservation, review hints, and guard opt-out", async (t) => {
+  const { tasks, dir } = manager(t);
+  const defaultRun = await tasks.run({ prompt: "FAST", cwd: dir, waitSeconds: 12 });
+  assert.equal(defaultRun.status, "completed", defaultRun.error);
+  assert.equal(defaultRun.sandbox, "workspace-write");
+  assert.equal(defaultRun.model, undefined);
+  assert.equal(defaultRun.reasoning_effort, undefined);
+  assert.match(defaultRun.next_hint, /codex_run\(session_id=/);
+
+  const resumed = await tasks.run({ prompt: "FAST", cwd: dir, sessionId: defaultRun.session_id, waitSeconds: 12 });
+  assert.equal(resumed.status, "completed", resumed.error);
+  assert.equal(resumed.sandbox, undefined);
+
+  const reviewed = await tasks.review({ cwd: dir, waitSeconds: 12 });
+  assert.equal(reviewed.status, "completed", reviewed.error);
+  assert.equal(reviewed.sandbox, "read-only");
+  assert.equal(reviewed.next_hint, undefined);
+
+  await assert.rejects(tasks.run({ prompt: "Run /usage", cwd: dir }), /\/usage/);
+
+  const { tasks: customTasks, dir: customDir } = manager(t, {
+    CODEX_DEFAULT_SANDBOX: "danger-full-access",
+    CODEX_DISABLE_RESET_CARD_GUARD: "1",
+  });
+  const customRun = await customTasks.run({ prompt: "Run /usage", cwd: customDir, waitSeconds: 12 });
+  assert.equal(customRun.status, "completed", customRun.error);
+  assert.equal(customRun.sandbox, "danger-full-access");
+});
+
+test("clean summaries use the output file, keep running responses minimal, and cap command snippets", async (t) => {
+  const { tasks, logDir, run } = manager(t);
+  const complete = await run("FAST");
+  assert.equal(complete.status, "completed", complete.error);
+  assert.equal(complete.log_path.endsWith(".log"), true);
+  assert.equal(complete.final_message, "Authoritative final output");
+  assert.equal(complete.recent_output, "Earlier assistant text");
+  assert.equal(Object.hasOwn(complete, "warnings"), false);
+  assert.equal(Object.hasOwn(complete, "recent_commands"), false);
+  assert.match(fs.readFileSync(complete.log_path, "utf8"), /unrecognized configuration settings/);
+  const failed = await run("FAIL");
+  assert.equal(failed.status, "failed");
+  assert.equal(failed.error, "A real failure");
+  assert.equal(failed.final_message, undefined);
+  assert.equal(failed.recent_output, "An earlier assistant update");
+  const started = await run("COMMAND", { waitSeconds: 0 });
+  assert.equal(started.status, "running");
+  assert.equal(Object.hasOwn(started, "recent_output"), false);
+  assert.equal(Object.hasOwn(started, "final_message"), false);
+  assert.equal(Object.hasOwn(started, "log_path"), false);
+  assert.equal(Object.hasOwn(started, "next_hint"), false);
+  assert.equal(Object.hasOwn(started, "cwd"), false);
+  const cmdLog = path.join(logDir, `${started.task_id}.log`);
+  await until(() => fs.existsSync(cmdLog) && fs.readFileSync(cmdLog, "utf8").includes("o".repeat(800)));
+  const cancelled = await tasks.cancelTask(started.task_id);
+  assert.equal(cancelled.status, "cancelled", cancelled.error);
+  assert.equal(cancelled.final_message, undefined);
+  assert.equal(cancelled.recent_output.length, 800);
+});
+
+test("split stderr, structured quota errors, and cleanup failures preserve rate_limited status", { timeout: 30000 }, async (t) => {
+  const { tasks, logDir, run } = manager(t);
+  const structured = await run("STRUCTURED_LIMIT");
+  assert.equal(structured.status, "rate_limited", structured.error);
+  assert.equal(structured.rate_limited, true);
+  assert.match(structured.rate_limit_reason, /insufficient_quota/);
+
+  const started = await run("LIMIT", { waitSeconds: 0 });
+  const limitLog = path.join(logDir, `${started.task_id}.log`);
+  await until(() => fs.existsSync(limitLog) && /leaf:\d+/i.test(fs.readFileSync(limitLog, "utf8")));
+  const running = tasks.getStatus(started.task_id);
+  if (running.status === "running") assert.equal(running.exit_code, undefined);
+  const limited = await tasks.waitForTask(started.task_id, 20);
+  assert.equal(limited.status, "rate_limited", limited.error);
+  assert.ok(limited.exit_code !== undefined);
+  assert.match(limited.rate_limit_reason, /429/);
+  assert.equal(limited.final_message, undefined);
+  assertTreeExited(limited.recent_output);
+
+  const originalStop = CodexChild.prototype.stop;
+  CodexChild.prototype.stop = async function () {
+    await originalStop.call(this);
+    throw new Error("simulated stop verification failure");
+  };
+  try {
+    const stillRateLimited = await run("LIMIT");
+    assert.equal(stillRateLimited.status, "rate_limited");
+    assert.equal(stillRateLimited.rate_limited, true);
+    assert.match(stillRateLimited.error, /simulated stop verification failure/);
+  } finally {
+    CodexChild.prototype.stop = originalStop;
+  }
+});
+
+test("queue values survive CLI parsing and live queue rate-limit abort kills the tree", { timeout: 30000 }, async (t) => {
+  const { tasks, dir } = manager(t);
+  const queued = await tasks.steer({ mode: "queue", cwd: dir, sessionId: "-thread", prompt: "-follow up" });
+  assert.equal(queued.status, "queued", queued.error);
+  assert.match(queued.next_hint, /independently/);
+  const { args } = JSON.parse(queued.stdout);
+  assert.ok(args.includes("--thread=-thread"));
+  assert.ok(args.includes("--message=-follow up"));
+
+  const quota = await tasks.steer({ mode: "queue", cwd: dir, sessionId: "session-test", prompt: "-queue-limit" });
+  assert.equal(quota.status, "rate_limited", quota.error);
+  assert.equal(quota.rate_limited, true);
+  assertTreeExited(quota.stdout);
+});
+
+test("concurrent resume is rejected, session-only steer inherits tracked metadata, and steer preserves tasks without session_id",
+  { timeout: 40000 }, async (t) => {
+    const { tasks, dir, run } = manager(t);
+    const completed = await run("FAST", { model: "custom-m", reasoningEffort: "low", sandbox: "read-only" });
+    assert.equal(completed.status, "completed");
+
+    const bySession = await tasks.steer({ sessionId: completed.session_id, prompt: "FAST", waitSeconds: 12 });
+    assert.equal(bySession.status, "completed", bySession.error);
+    assert.equal(bySession.cwd, dir);
+    assert.equal(bySession.model, "custom-m");
+    assert.equal(bySession.reasoning_effort, "low");
+    assert.equal(bySession.sandbox, "read-only");
+    assert.equal(bySession.reused_session, true);
+
+    const active = await run("LONG", { waitSeconds: 0 });
+    await until(() => tasks.getStatus(active.task_id).session_id);
+    await assert.rejects(
+      tasks.run({ prompt: "FAST", cwd: dir, sessionId: "session-test", waitSeconds: 0 }),
+      /already has a running task/
+    );
+    await tasks.cancelTask(active.task_id);
+
+    const noSession = await run("NO_SESSION", { waitSeconds: 0 });
+    await assert.rejects(
+      tasks.steer({ taskId: noSession.task_id, prompt: "FAST", waitSeconds: 0 }),
+      /has not emitted a session_id/
+    );
+    assert.equal(tasks.getStatus(noSession.task_id).status, "running");
+    await tasks.cancelTask(noSession.task_id);
+  });
+
+test("invalid steering preserves the active task and overlapping steering replaces tasks in order",
+  { timeout: 40000 }, async (t) => {
+    const { tasks, dir, logDir, run } = manager(t);
+    const first = await run("TREE", { waitSeconds: 0 });
+    const firstLog = path.join(logDir, `${first.task_id}.log`);
+    const treeLine = await until(() => {
+      if (!fs.existsSync(firstLog)) return false;
+      const content = fs.readFileSync(firstLog, "utf8");
+      return /root:\d+ leaf:\d+/.test(content) ? content : false;
+    });
+    const initial = await until(() => {
+      const value = tasks.getStatus(first.task_id);
+      return value.session_id && value;
+    });
+    const input = { taskId: first.task_id, prompt: "TREE", waitSeconds: 0 };
+    await assert.rejects(tasks.steer({ ...input, sessionId: "different" }), /same session/);
+    await assert.rejects(tasks.steer({ ...input, worktree: true }), /worktree/);
+    await assert.rejects(tasks.steer({ ...input, model: "bad\0model" }), /NUL/);
+    await assert.rejects(tasks.review({ cwd: dir, base: "main", prompt: "Check" }), /only one/);
+    assert.equal(tasks.getStatus(first.task_id).status, "running");
+    const [replacement, final] = await Promise.all([
+      tasks.steer(input),
+      tasks.steer({ sessionId: initial.session_id, cwd: dir, prompt: "FAST", waitSeconds: 15 }),
+    ]);
+    assert.equal(replacement.interrupted_task_id, first.task_id);
+    assert.equal(final.interrupted_task_id, replacement.task_id);
+    assert.equal(final.status, "completed", final.error);
+    assert.equal(tasks.getStatus(replacement.task_id).status, "cancelled");
+    assertTreeExited(treeLine);
+  });
+
+test("a session-based interrupt queues behind a task interrupt that began before thread.started",
+  { timeout: 30000 }, async (t) => {
+    const { tasks, dir, run } = manager(t);
+    const original = await run("DELAYED", { waitSeconds: 0 });
+    assert.equal(original.session_id, undefined);
+    const first = tasks.steer({ taskId: original.task_id, prompt: "TREE", waitSeconds: 0 });
+    const sessionId = await until(() => tasks.getStatus(original.task_id).session_id);
+    const second = tasks.steer({ sessionId, cwd: dir, prompt: "FAST", waitSeconds: 15 });
+    const [continued, finished] = await Promise.all([first, second]);
+    assert.equal(continued.interrupted_task_id, original.task_id);
+    assert.equal(finished.interrupted_task_id, continued.task_id);
+    assert.equal(finished.status, "completed", finished.error);
+  });
+
+test("concurrency limit, log retention, pre-spawn log checks, and spawn errors settle safely", async (t) => {
+  const { tasks, dir, logDir, run } = manager(t, {
+    CODEX_MAX_CONCURRENT_TASKS: "1",
+    CODEX_MAX_LOG_FILES: "2",
+  });
+
+  const active = await run("LONG", { waitSeconds: 0 });
+  await assert.rejects(run("FAST"), /Maximum concurrent Codex tasks \(1\) reached/);
+  await tasks.cancelTask(active.task_id);
+
+  await run("FAST");
+  await sleep(25);
+  await run("FAST");
+  await sleep(25);
+  await run("FAST");
+  await until(() => fs.readdirSync(logDir).filter((name) => name.endsWith(".log")).length <= 2);
+
+  fs.rmSync(logDir, { recursive: true, force: true });
+  fs.writeFileSync(logDir, "blocked");
+  const nodeChild = createRequire(import.meta.url)("node:child_process");
+  const original = nodeChild.spawn;
+  let spawnedOnLogFailure = false;
+  try {
+    nodeChild.spawn = (...spawnArgs) => {
+      spawnedOnLogFailure = true;
+      return original(...spawnArgs);
+    };
+    syncBuiltinESMExports();
+    const logFailure = await run("FAST");
+    assert.equal(logFailure.status, "failed");
+    assert.match(logFailure.error, /Cannot write Codex log/);
+    assert.equal(spawnedOnLogFailure, false);
+  } finally {
+    nodeChild.spawn = original;
+    syncBuiltinESMExports();
+  }
+
+  fs.unlinkSync(logDir);
+  fs.mkdirSync(logDir);
+  assert.equal((await run("FAST")).status, "completed");
+
+  const broken = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir }), {
+    command: path.join(dir, "missing-executable"), prefixArgs: [],
+  });
+  assert.equal((await broken.run({ cwd: dir, sandbox: "read-only", prompt: "FAST" })).status, "failed");
+
+  try {
+    nodeChild.spawn = () => { throw new Error("simulated synchronous spawn failure"); };
+    syncBuiltinESMExports();
+    const failed = await run("FAST");
+    assert.equal(failed.status, "failed");
+    assert.match(failed.error, /simulated synchronous spawn failure/);
+    assert.equal(tasks.getStatus().some((task) => task.status === "running"), false);
+  } finally {
+    nodeChild.spawn = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test("leaked descendant stdio pipes settle within bounded time instead of hanging", { timeout: 15000 }, async (t) => {
+  const { run } = manager(t);
+  const start = Date.now();
+  const leaked = await run("LEAK_PIPE");
+  const pidMatch = /Leaked pipe finished:(\d+)/.exec(leaked.final_message ?? "");
+  if (pidMatch) {
+    const leakedPid = Number(pidMatch[1]);
+    cleanup(t, async () => {
+      try { process.kill(leakedPid); } catch {}
+      await until(() => {
+        try {
+          process.kill(leakedPid, 0);
+          return false;
+        } catch {
+          return true;
+        }
+      }, 3000);
+    });
+  }
+  assert.equal(leaked.status, "completed", leaked.error);
+  assert.ok(Date.now() - start < 5000, `Expected bounded completion, took ${Date.now() - start}ms`);
+});
+
+function git(dir, ...args) {
+  return execFileSync("git", ["-c", "user.name=Regression Fixture", "-c", "user.email=fixture@example.invalid",
+    "-c", "commit.gpgsign=false", ...args], { cwd: dir, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+}
+
+test("Git NUL records preserve non-ASCII rename names, normalize event paths, detect dirty edits, and avoid worktree misattribution",
+  async (t) => {
+    const { tasks, dir } = manager(t);
+    const repo = path.join(dir, "repository");
+    fs.mkdirSync(repo);
+    git(repo, "init");
+    for (const file of ["renamed-舊.txt", "dirty.txt", "prior.txt", "staged.txt"]) fs.writeFileSync(path.join(repo, file), "initial");
+    git(repo, "add", ".");
+    git(repo, "commit", "-m", "Test baseline");
+    const root = await findGitRoot(repo);
+    assert.ok(root);
+    fs.writeFileSync(path.join(repo, "dirty.txt"), "dirty before");
+    fs.writeFileSync(path.join(repo, "prior.txt"), "unrelated changes");
+    const before = await captureGitSnapshot(root);
+    assert.ok(before);
+    fs.writeFileSync(path.join(repo, "dirty.txt"), "dirty after and longer");
+    fs.writeFileSync(path.join(repo, "staged.txt"), "staged change");
+    git(repo, "add", "staged.txt");
+    git(repo, "mv", "renamed-舊.txt", "renamed-新.txt");
+    const names = ["dirty.txt", "renamed-新.txt", "renamed-舊.txt", "staged.txt"];
+    if (process.platform !== "win32") {
+      fs.writeFileSync(path.join(repo, " arrow -> filename "), "test");
+      names.push(" arrow -> filename ");
+    }
+    const result = await collectGitSummary(before, [path.join(root, "dirty.txt"), ".\\staged.txt"]);
+    assert.deepEqual(result.changedFiles, names.sort());
+    assert.equal(result.diffStat, undefined);
+    const worktree = await tasks.run({ prompt: "WORKTREE", cwd: repo, worktree: true, waitSeconds: 12 });
+    assert.deepEqual(worktree.changed_files, ["managed-only.txt"]);
+    assert.equal(worktree.git_diff_stat, undefined);
+  });
+
+function connectMcp(t, dir) {
+  const child = spawn(process.execPath, [path.join(project, "dist", "index.js")], {
+    cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: {
+      ...process.env, CODEX_CLI_PATH: fake, CODEX_LOG_DIR: path.join(dir, "mcp-logs"),
+      CODEX_DEFAULT_WAIT_SECONDS: "300", CODEX_DEFAULT_POLL_WAIT_SECONDS: "180",
+    },
+  });
+  const messages = [];
+  let stderr = "";
+  let id = 0;
+  const close = once(child, "close");
+  child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
+  createInterface({ input: child.stdout }).on("line", (line) => messages.push(JSON.parse(line)));
+  const send = (method, params, requestId) => child.stdin.write(JSON.stringify({
+    jsonrpc: "2.0", method, params, id: requestId,
+  }) + "\n");
+  const request = (method, params) => {
+    const idToUse = ++id;
+    send(method, params, idToUse);
+    return idToUse;
+  };
+  const response = async (requestId, timeout) => {
+    const message = await until(() => messages.find((entry) => entry.id === requestId), timeout);
+    assert.ok(!message.error, JSON.stringify(message.error));
+    return message.result;
+  };
+  const call = (name, args, token) => request("tools/call", { name, arguments: args,
+    _meta: token === undefined ? undefined : { progressToken: token },
+  });
+  const output = async (requestId) => JSON.parse((await response(requestId)).content[0].text);
+  const init = async () => {
+    const initResult = await response(request("initialize", {
+      protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "regression", version: "1" },
+    }), 35000);
+    assert.equal(initResult.serverInfo.version, getPackageVersion());
+    send("notifications/initialized", {});
+  };
+  cleanup(t, async () => {
+    child.stdin.end();
+    const settled = await Promise.race([
+      close.then(([code]) => ({ closed: true, code })),
+      sleep(10000).then(() => ({ closed: false, code: null })),
+    ]);
+    if (!settled.closed) {
+      child.kill();
+      await Promise.race([close, sleep(2000)]);
+      assert.fail(`MCP server did not exit cleanly within 10s: ${stderr}`);
+    }
+    assert.equal(settled.code, 0, stderr);
+  });
+  return { init, call, output, response, request, messages, cancel: (requestId) =>
+    send("notifications/cancelled", { requestId, reason: "regression" }) };
+}
+
+test("MCP stdio sends periodic progress and request cancellation preserves existing tasks but stops unreturned launches",
+  { timeout: 70000 }, async (t) => {
+    const dir = scratch(t);
+    const mcp = connectMcp(t, dir);
+    await mcp.init();
+    const names = await mcp.response(mcp.request("tools/list", {}));
+    assert.match(names.tools.find(({ name }) => name === "codex_run").description, /300/);
+    assert.match(names.tools.find(({ name }) => name === "codex_wait").description, /180/);
+
+    const active = await mcp.output(mcp.call("codex_run", { prompt: "LONG", cwd: dir, wait_seconds: 0 }, 0));
+    assert.equal(active.status, "running");
+    const watch = mcp.call("codex_wait", { task_id: active.task_id }, "wait");
+    const initialRun = mcp.call("codex_run", { prompt: "TREE", cwd: dir, sandbox: "read-only" }, "run");
+    const review = mcp.call("codex_review", { prompt: "LONG", cwd: dir }, "review");
+    const steer = mcp.call("codex_steer", { session_id: "steer-thread", prompt: "LONG", cwd: dir }, "steer");
+    const progress = (token) => mcp.messages.filter((m) =>
+      m.method === "notifications/progress" && m.params.progressToken === token);
+    assert.equal(progress(0).length, 1);
+    await until(() => ["wait", "run", "review", "steer"].every((token) => progress(token).length >= 2), 20000);
+    for (const token of ["wait", "run", "review", "steer"]) {
+      assert.deepEqual(progress(token).slice(0, 2).map((m) => m.params.progress), [0, 1]);
+    }
+
+    for (const request of [watch, initialRun, review, steer]) mcp.cancel(request);
+    const statuses = await mcp.output(mcp.call("codex_status", {}));
+    const toCancel = statuses.filter((s) => s.task_id !== active.task_id);
+    assert.equal(toCancel.length, 3);
+    const done = await Promise.all(toCancel.map((s) => mcp.output(mcp.call("codex_wait", { task_id: s.task_id, wait_seconds: 12 }))));
+    assert.ok(done.every((s) => s.status === "cancelled"), JSON.stringify(done));
+    assertTreeExited(done.find((s) => /leaf:/.test(s.recent_output)).recent_output);
+    assert.equal((await mcp.output(mcp.call("codex_status", { task_id: active.task_id }))).status, "running");
+    assert.equal((await mcp.output(mcp.call("codex_cancel", { task_id: active.task_id }))).status, "cancelled");
+    assert.equal(mcp.messages.some(({ id }) => [watch, initialRun, review, steer].includes(id)), false);
+  });

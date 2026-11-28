@@ -1,0 +1,53 @@
+{
+  "name": "agent-codexcli",
+  "version": "1.0.0",
+  "description": "MCP server & Agent Skill to orchestrate local OpenAI Codex CLI with session resume, async polling, mid-flight steering, and quota safeguards.",
+  "license": "MIT",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "agent-codexcli": "dist/index.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "README.zh-CN.md",
+    "LICENSE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/ZqwerR/Agent-CodexCLI.git"
+  },
+  "homepage": "https://github.com/ZqwerR/Agent-CodexCLI#readme",
+  "bugs": {
+    "url": "https://github.com/ZqwerR/Agent-CodexCLI/issues"
+  },
+  "keywords": [
+    "mcp",
+    "mcp-server",
+    "codex",
+    "codex-cli",
+    "agent-skill",
+    "antigravity",
+    "openai-codex"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run typecheck && npm run build && node --test tests/regression.test.mjs",
+    "start": "node dist/index.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.25.0",
+    "zod": "^3.25.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.8.0"
+  }
+}
