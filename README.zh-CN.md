@@ -1,8 +1,8 @@
-# Agent-CodexCLI
+# Agent-CodexCLI-MCP-SKILL
 
 [English](./README.md) | 简体中文
 
-**Agent-CodexCLI**（`agent-codexcli`）是一个面向任意 MCP 兼容 AI Agent 的 **MCP Server + Agent Skill**，用于编排本地 [OpenAI Codex CLI](https://github.com/openai/codex) 作为执行器（Executor）——支持会话复用、异步轮询、运行中途纠偏（Steer）、有界进程树与管道清理、Git 变更摘要以及配额安全保护。
+**Agent-CodexCLI-MCP-SKILL**（MCP Server 和 Agent Skill 的标识符均为 `agent-codexcli`）是一个面向任意 MCP 兼容 AI Agent 的 **MCP Server + Agent Skill**，用于编排本地 [OpenAI Codex CLI](https://github.com/openai/codex) 作为执行器（Executor）——支持会话复用、异步轮询、运行中途纠偏（Steer）、有界进程树与管道清理、Git 变更摘要以及配额安全保护。
 
 ## 核心特性
 
@@ -23,8 +23,8 @@
 ## 安装与构建
 
 ```bash
-git clone https://github.com/ZqwerR/Agent-CodexCLI.git
-cd Agent-CodexCLI
+git clone https://github.com/ZqwerR/Agent-CodexCLI-MCP-SKILL.git
+cd Agent-CodexCLI-MCP-SKILL
 npm install
 npm run build
 ```
@@ -33,14 +33,14 @@ npm run build
 
 ### 通用 MCP 客户端配置
 
-在你的 MCP 客户端配置文件中添加 `agent-codexcli`（将 `/path/to/Agent-CodexCLI` 替换为实际路径）：
+在你的 MCP 客户端配置文件中添加 `agent-codexcli`（将 `/path/to/Agent-CodexCLI-MCP-SKILL` 替换为实际路径）：
 
 ```json
 {
   "mcpServers": {
     "agent-codexcli": {
       "command": "node",
-      "args": ["/path/to/Agent-CodexCLI/dist/index.js"]
+      "args": ["/path/to/Agent-CodexCLI-MCP-SKILL/dist/index.js"]
     }
   }
 }
@@ -61,7 +61,7 @@ Antigravity 对单次 MCP 工具调用的默认超时上限为 **180 秒（3m0s�
   "mcpServers": {
     "agent-codexcli": {
       "command": "node",
-      "args": ["C:/path/to/Agent-CodexCLI/dist/index.js"],
+      "args": ["C:/path/to/Agent-CodexCLI-MCP-SKILL/dist/index.js"],
       "env": {
         "CODEX_DEFAULT_WAIT_SECONDS": "165",
         "CODEX_DEFAULT_POLL_WAIT_SECONDS": "165"
@@ -80,7 +80,7 @@ Antigravity 对单次 MCP 工具调用的默认超时上限为 **180 秒（3m0s�
 
 ## 模型与推理强度继承策略
 
-默认情况下，**Agent-CodexCLI 不会强行指定模型或推理强度**：
+默认情况下，**Agent-CodexCLI-MCP-SKILL 不会强行指定模型或推理强度**：
 
 - 当未设置 `CODEX_DEFAULT_MODEL` 和 `CODEX_DEFAULT_REASONING_EFFORT`（且单次调用也未显式传参）时，`agent-codexcli` 不会向 Codex CLI 传递 `--model`、`review_model` 与 `model_reasoning_effort`，从而**完全继承你本地 `~/.codex/config.toml` 中的默认配置**（包括自定义 Provider、鉴权、MCP 与插件）。
 - 若设置了 `CODEX_DEFAULT_MODEL` 或单次传入 `model`，`codex_run` / `codex_steer` 会传递 `--model=...`，而 `codex_review` 会同时设置 `--model=...` 与 `-c review_model=...`。

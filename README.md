@@ -1,8 +1,8 @@
-# Agent-CodexCLI
+# Agent-CodexCLI-MCP-SKILL
 
 English | [简体中文](./README.zh-CN.md)
 
-**Agent-CodexCLI** (`agent-codexcli`) is an MCP server and Agent Skill that lets any MCP-compatible AI agent orchestrate your local [OpenAI Codex CLI](https://github.com/openai/codex) as an execution engine — with session reuse, async polling, mid-flight steering, bounded process-tree cleanup, Git diff tracking, and quota safeguards.
+**Agent-CodexCLI-MCP-SKILL** (MCP server & Skill identifier: `agent-codexcli`) is an MCP server and Agent Skill that lets any MCP-compatible AI agent orchestrate your local [OpenAI Codex CLI](https://github.com/openai/codex) as an execution engine — with session reuse, async polling, mid-flight steering, bounded process-tree cleanup, Git diff tracking, and quota safeguards.
 
 ## Features
 
@@ -23,8 +23,8 @@ English | [简体中文](./README.zh-CN.md)
 ## Installation & Build
 
 ```bash
-git clone https://github.com/ZqwerR/Agent-CodexCLI.git
-cd Agent-CodexCLI
+git clone https://github.com/ZqwerR/Agent-CodexCLI-MCP-SKILL.git
+cd Agent-CodexCLI-MCP-SKILL
 npm install
 npm run build
 ```
@@ -33,14 +33,14 @@ npm run build
 
 ### Generic MCP Client
 
-Add `agent-codexcli` to your MCP client configuration (replace `/path/to/Agent-CodexCLI` with your cloned directory):
+Add `agent-codexcli` to your MCP client configuration (replace `/path/to/Agent-CodexCLI-MCP-SKILL` with your cloned directory):
 
 ```json
 {
   "mcpServers": {
     "agent-codexcli": {
       "command": "node",
-      "args": ["/path/to/Agent-CodexCLI/dist/index.js"]
+      "args": ["/path/to/Agent-CodexCLI-MCP-SKILL/dist/index.js"]
     }
   }
 }
@@ -61,7 +61,7 @@ Antigravity uses a **180-second (3m0s)** default per-call MCP timeout (and expos
   "mcpServers": {
     "agent-codexcli": {
       "command": "node",
-      "args": ["C:/path/to/Agent-CodexCLI/dist/index.js"],
+      "args": ["C:/path/to/Agent-CodexCLI-MCP-SKILL/dist/index.js"],
       "env": {
         "CODEX_DEFAULT_WAIT_SECONDS": "165",
         "CODEX_DEFAULT_POLL_WAIT_SECONDS": "165"
@@ -80,7 +80,7 @@ Antigravity uses a **180-second (3m0s)** default per-call MCP timeout (and expos
 
 ## Model & Reasoning Effort Inheritance
 
-By default, **Agent-CodexCLI does NOT force a model or reasoning effort**:
+By default, **Agent-CodexCLI-MCP-SKILL does NOT force a model or reasoning effort**:
 
 - When `CODEX_DEFAULT_MODEL` and `CODEX_DEFAULT_REASONING_EFFORT` are unset (and not passed per tool call), `agent-codexcli` omits `--model`, `review_model`, and `model_reasoning_effort` so Codex CLI directly **inherits your local `~/.codex/config.toml`** (including custom providers, auth, MCPs, and plugins).
 - If you set `CODEX_DEFAULT_MODEL` or pass `model` per call, `codex_run` / `codex_steer` pass `--model=...`, and `codex_review` sets both `--model=...` and `-c review_model=...`.

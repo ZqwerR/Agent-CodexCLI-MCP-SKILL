@@ -17,11 +17,11 @@
   ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/ZqwerR/Agent-CodexCLI.git"
+    "url": "git+https://github.com/ZqwerR/Agent-CodexCLI-MCP-SKILL.git"
   },
-  "homepage": "https://github.com/ZqwerR/Agent-CodexCLI#readme",
+  "homepage": "https://github.com/ZqwerR/Agent-CodexCLI-MCP-SKILL#readme",
   "bugs": {
-    "url": "https://github.com/ZqwerR/Agent-CodexCLI/issues"
+    "url": "https://github.com/ZqwerR/Agent-CodexCLI-MCP-SKILL/issues"
   },
   "keywords": [
     "mcp",
