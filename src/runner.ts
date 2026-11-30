@@ -93,6 +93,7 @@ export interface RunningTaskSummary {
   session_id?: string;
   elapsed_ms: number;
   stopping?: true;
+  new_messages?: string[];
 }
 
 export interface CompletedTaskSummary {
@@ -108,6 +109,7 @@ export interface CompletedTaskSummary {
   rate_limited: boolean;
   rate_limit_reason?: string;
   final_message?: string;
+  new_messages?: string[];
   changed_files?: string[];
   git_diff_stat?: string;
   token_usage?: TokenUsage;
@@ -419,18 +421,19 @@ export class CodexTaskManager {
       }
     }
     signal?.throwIfAborted();
-    return this.toSummary(task);
+    return this.toSummary(task, { consumeMessages: true });
   }
 
   getStatus(taskId?: string): TaskSummary | TaskSummary[] {
-    if (taskId) return this.toSummary(this.findTask(taskId));
-    return [...this.tasks.values()].sort((a, b) => b.startedAt - a.startedAt).map((task) => this.toSummary(task));
+    if (taskId) return this.toSummary(this.findTask(taskId), { consumeMessages: false });
+    return [...this.tasks.values()].sort((a, b) => b.startedAt - a.startedAt)
+      .map((task) => this.toSummary(task, { consumeMessages: false }));
   }
 
   async cancelTask(taskId: string): Promise<TaskSummary> {
     const task = this.findTask(taskId);
     await this.stopTask(task, "cancelled", "Cancelled by Orchestrator via codex_cancel.");
-    return this.toSummary(task);
+    return this.toSummary(task, { consumeMessages: true });
   }
 
   private findTask(taskId: string): InternalTask {
@@ -883,7 +886,7 @@ export class CodexTaskManager {
     }
   }
 
-  private toSummary(task: InternalTask): TaskSummary {
+  private toSummary(task: InternalTask, { consumeMessages = true }: { consumeMessages?: boolean } = {}): TaskSummary {
     if (task.finishedAt === undefined) {
       const running: RunningTaskSummary = {
         task_id: task.id,
@@ -892,11 +895,17 @@ export class CodexTaskManager {
       };
       if (task.accumulator.sessionId) running.session_id = task.accumulator.sessionId;
       if (task.stopReason) running.stopping = true;
+      const newMessages = task.accumulator.drainUnreadAgentMessages({ consume: consumeMessages });
+      if (newMessages.length) running.new_messages = newMessages;
       return running;
     }
 
     const { mode, cwd, model, reasoningEffort, sandbox } = task.options;
     const status = task.status as Exclude<TaskStatus, "running">;
+    const newMessages = task.accumulator.drainUnreadAgentMessages({
+      consume: consumeMessages,
+      excludeFinalMessage: status === "completed" ? task.finalMessage : undefined,
+    });
     const nextHint =
       status === "rate_limited"
         ? "Stop and report the quota error to the user before retrying."
@@ -925,6 +934,7 @@ export class CodexTaskManager {
       recent_output: recentOutput,
       event_count: task.accumulator.eventCount,
       final_message: status === "completed" ? task.finalMessage : undefined,
+      ...(newMessages.length ? { new_messages: newMessages } : {}),
       changed_files: task.changedFiles?.length ? task.changedFiles : undefined,
       git_diff_stat: task.gitDiffStat,
       token_usage: task.accumulator.tokenUsage,

@@ -14,6 +14,14 @@ export interface ParsedLineOutcome {
   sessionId?: string;
 }
 
+interface AgentMessage {
+  id?: string;
+  text: string;
+  completed: boolean;
+  deliveredText?: string;
+  deliveredCompleted?: boolean;
+}
+
 export class CodexEventAccumulator {
   sessionId?: string;
   lastCompletedAgentMessage = "";
@@ -26,6 +34,8 @@ export class CodexEventAccumulator {
   readonly errors: string[] = [];
   readonly changedFiles = new Set<string>();
 
+  private readonly agentMessages: AgentMessage[] = [];
+  private readonly agentMessagesById = new Map<string, AgentMessage>();
   private readonly extraRateLimitPatterns: string[];
 
   constructor(extraRateLimitPatterns: string[] = []) {
@@ -38,6 +48,40 @@ export class CodexEventAccumulator {
 
   recordCommandOutput(output: string): void {
     if (output.trim()) this.lastCommandOutput = truncateOutput(output);
+  }
+
+  drainUnreadAgentMessages({ consume = true, excludeFinalMessage, maxTotalChars = 4000 }: {
+    consume?: boolean;
+    excludeFinalMessage?: string;
+    maxTotalChars?: number;
+  } = {}): string[] {
+    const unread = this.agentMessages.filter((entry) => !entry.deliveredCompleted && entry.text !== entry.deliveredText);
+    const finalMessage = excludeFinalMessage?.trim();
+    let index = unread.length - 1;
+    if (finalMessage && unread[index]?.text === finalMessage) index -= 1;
+
+    const messages: string[] = [];
+    let remaining = Math.floor(maxTotalChars);
+    for (; index >= 0 && remaining > 0; index -= 1) {
+      const { text } = unread[index];
+      if (text.length > remaining) {
+        if (messages.length > 0) break;
+        messages.push(`…${text.slice(text.length - remaining + 1)}`);
+        remaining = 0;
+      } else {
+        messages.push(text);
+        remaining -= text.length;
+      }
+    }
+
+    if (consume) {
+      // Advance past the full snapshot, including entries omitted from this response.
+      for (const entry of unread) {
+        entry.deliveredText = entry.text;
+        entry.deliveredCompleted = entry.completed;
+      }
+    }
+    return messages.reverse();
   }
 
   feedLine(rawLine: string): ParsedLineOutcome {
@@ -120,6 +164,11 @@ export class CodexEventAccumulator {
           if (type === "item.completed") this.lastCompletedAgentMessage = text;
           this.lastActivity = "assistant response received";
         }
+        const trimmed = text.trim();
+        if (trimmed && (type === "item.updated" || type === "item.completed")) {
+          const id = typeof item.id === "string" && item.id ? item.id : undefined;
+          this.recordAgentMessage(trimmed, type === "item.completed", id);
+        }
         return { rateLimited: false };
       }
 
@@ -173,6 +222,20 @@ export class CodexEventAccumulator {
     }
 
     return { rateLimited: false };
+  }
+
+  private recordAgentMessage(text: string, completed: boolean, id?: string): void {
+    const last = this.agentMessages.at(-1);
+    const openAnonymousEntry = last && !last.id && !last.completed ? last : undefined;
+    const entry = id ? this.agentMessagesById.get(id) : openAnonymousEntry;
+    if (entry) {
+      entry.text = text;
+      entry.completed ||= completed;
+    } else {
+      const message = { id, text, completed };
+      this.agentMessages.push(message);
+      if (id) this.agentMessagesById.set(id, message);
+    }
   }
 
   private checkRawTextForRateLimit(line: string): ParsedLineOutcome {

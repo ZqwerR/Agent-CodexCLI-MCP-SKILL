@@ -2,11 +2,16 @@ import fs from "node:fs";
 import os from "node:os";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const args = process.argv.slice(2);
 const emit = (event) => console.log(JSON.stringify(event));
-const message = (text, type = "item.completed") => emit({ type, item: { type: "agent_message", text } });
+const message = (text, type = "item.completed", id) => emit({ type, item: { type: "agent_message", text, id } });
 const hang = () => setInterval(() => {}, 1000);
+
+async function waitForConversationStage(stage) {
+  while (!fs.existsSync(`conversation-${stage}`)) await sleep(25);
+}
 
 async function tree() {
   const child = spawn(process.execPath, ["-e", "process.on('SIGTERM',()=>{});console.log('ready');setInterval(()=>{},1000)"], {
@@ -83,6 +88,24 @@ if (args[0] === "queue") {
       case "COMMAND":
         emit({ type: "item.updated", item: { type: "command_execution", command: "node", aggregated_output: "o".repeat(850) } });
         hang();
+        break;
+      case "CONVERSATION":
+        message("  I started checking the results.  ", "item.completed", "intro");
+        emit({ type: "item.completed", item: { type: "command_execution", command: "node", aggregated_output: "Command output" } });
+        emit({ type: "item.completed", item: { type: "reasoning", text: "Reasoning text" } });
+        emit({ type: "item.completed", item: { type: "file_change", text: "File change text" } });
+        emit({ type: "item.completed", item: { type: "mcp_tool_call", text: "Tool output" } });
+        process.stderr.write(`${JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Stderr text" } })}\n`);
+        message("I found", "item.updated", "stream");
+        await waitForConversationStage("update");
+        message("I found the discrepancy.", "item.updated", "stream");
+        await waitForConversationStage("complete");
+        message("I found the discrepancy.", "item.completed", "stream");
+        await waitForConversationStage("finish");
+        message("Mid-turn update", "item.completed", "intermediate");
+        message("Final summary", "item.completed", "final");
+        fs.writeFileSync(args[args.indexOf("-o") + 1], "Final summary");
+        emit({ type: "turn.completed", usage: {} });
         break;
       case "WORKTREE":
         emit({ type: "item.completed", item: { type: "file_change", changes: [{ path: "managed-only.txt" }] } });

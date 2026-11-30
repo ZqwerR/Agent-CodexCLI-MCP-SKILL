@@ -71,6 +71,7 @@ Defaults for new runs: model=${defaultModelLabel}, reasoning_effort=${defaultEff
 When session_id is provided and sandbox is omitted, saved session permissions are preserved instead of reapplying CODEX_DEFAULT_SANDBOX.
 Progress notifications are emitted every 15s when the client supplies a progressToken.
 If execution exceeds wait_seconds, returns status="running" with task_id so you can call codex_wait / codex_status / codex_cancel.
+Running and terminal summaries include new_messages when there is unread conversational agent_message text. This call consumes those updates.
 If status="rate_limited", STOP immediately and ask the user; never retry or trigger a reset card.`,
   {
     prompt: z
@@ -167,7 +168,8 @@ server.tool(
   `Run a code review with Codex CLI (\`codex exec review\`), read-only by default (accepts sandbox override).
 Defaults: sandbox="read-only", model=${defaultModelLabel}, reasoning_effort=${defaultEffortLabel}, wait_seconds=${config.defaultWaitSeconds}.
 When model is specified (or CODEX_DEFAULT_MODEL is set), it also sets Codex's review_model override.
-If no review target (uncommitted/base/commit/prompt) is provided, defaults to uncommitted changes.`,
+If no review target (uncommitted/base/commit/prompt) is provided, defaults to uncommitted changes.
+Running and terminal summaries include new_messages when unread conversational text is available.`,
   {
     cwd: z
       .string()
@@ -256,7 +258,7 @@ If no review target (uncommitted/base/commit/prompt) is provided, defaults to un
 
 server.tool(
   "codex_wait",
-  `Wait up to wait_seconds (default ${config.defaultPollWaitSeconds}) for a background Codex task to finish. Returns minimal status ({task_id, status, session_id, elapsed_ms}) while still running, and full structured output once finished. Emits progress notifications every 15s when the client supplies a progressToken.`,
+  `Wait up to wait_seconds (default ${config.defaultPollWaitSeconds}) for a background Codex task to finish. Returns minimal status while still running and full structured output once finished. Running and terminal summaries include and consume unread conversational agent_message text in new_messages when available. Emits progress notifications every 15s when the client supplies a progressToken.`,
   {
     task_id: z.string().min(1).describe("The task_id returned by codex_run or codex_review."),
     wait_seconds: z
@@ -282,7 +284,7 @@ server.tool(
 
 server.tool(
   "codex_status",
-  "Non-blocking check of a specific Codex task_id, or omit task_id to list all active and recent Codex tasks managed by this server.",
+  "Non-blocking check of a specific Codex task_id, or omit task_id to list all active and recent Codex tasks managed by this server. Running and terminal summaries can include new_messages as a read-only peek at unread conversational agent_message text.",
   {
     task_id: z
       .string()
@@ -307,7 +309,7 @@ server.tool(
   "codex_steer",
   `Send a new or updated instruction to an in-progress or existing Codex session.
 Two modes:
-- "interrupt" (DEFAULT): Cancels the running Codex task (if active and session_id is known) and resumes the same session_id with the new prompt so Codex stops obsolete work right away.
+- "interrupt" (DEFAULT): Cancels the running Codex task (if active and session_id is known) and resumes the same session_id with the new prompt so Codex stops obsolete work right away. The new task's summary includes new_messages when unread conversational text is available.
 - "queue": Enqueues a follow-up independently via CLI arguments (subject to platform command-line length and process visibility limits) using saved session settings; rejects per-call model, reasoning_effort, and sandbox overrides. Use only when explicitly requested.
 Applies the best-effort reset-card prompt guard unless CODEX_DISABLE_RESET_CARD_GUARD=1 or true.`,
   {

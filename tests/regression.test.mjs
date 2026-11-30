@@ -58,7 +58,7 @@ function manager(t, envOverrides = {}, invocation = { command: process.execPath,
 async function until(fn, timeout = 10000) {
   const end = Date.now() + timeout;
   do {
-    const result = fn();
+    const result = await fn();
     if (result) return result;
     await sleep(30);
   } while (Date.now() < end);
@@ -235,6 +235,81 @@ test("quota detection catches structured quota codes, ignores telemetry, and pre
   );
 });
 
+function feedAgentMessage(accumulator, text, type = "item.completed", id) {
+  accumulator.feedLine(JSON.stringify({ type, item: { type: "agent_message", text, id } }));
+}
+
+test("agent message delivery tracks keyed snapshots when items complete out of order", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "First draft", "item.updated", "first");
+  feedAgentMessage(accumulator, "Second message", "item.completed", "second");
+  feedAgentMessage(accumulator, "First revised draft", "item.updated", "first");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), ["First revised draft", "Second message"]);
+
+  feedAgentMessage(accumulator, "First message", "item.completed", "first");
+  feedAgentMessage(accumulator, "Second message", "item.completed", "second");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), ["First message"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+});
+
+test("anonymous agent messages coalesce only with the latest open anonymous entry", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "Started text", "item.started");
+  feedAgentMessage(accumulator, "  \n  ");
+  feedAgentMessage(accumulator, "  First draft  ", "item.updated", "");
+  feedAgentMessage(accumulator, "First message", "item.updated");
+  feedAgentMessage(accumulator, "First message");
+  feedAgentMessage(accumulator, "Detached draft", "item.updated");
+  feedAgentMessage(accumulator, "Keyed message", "item.completed", "keyed");
+  feedAgentMessage(accumulator, "New anonymous message");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), [
+    "First message", "Detached draft", "Keyed message", "New anonymous message",
+  ]);
+  feedAgentMessage(accumulator, "  Another message  ");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), ["Another message"]);
+});
+
+test("final message exclusion suppresses only the trailing unread match and respects peeks", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "Final summary");
+  feedAgentMessage(accumulator, "Intermediate");
+  feedAgentMessage(accumulator, "Final summary");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false, excludeFinalMessage: "  Final summary  " }),
+    ["Final summary", "Intermediate"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false }), ["Final summary", "Intermediate", "Final summary"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ excludeFinalMessage: "Final summary" }), ["Final summary", "Intermediate"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+
+  feedAgentMessage(accumulator, "Final summary");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ excludeFinalMessage: "Final summary" }), []);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+});
+
+test("agent message cap keeps the newest messages in order and truncates an oversized message to its tail", () => {
+  const accumulator = new CodexEventAccumulator();
+  const middle = "m".repeat(1600);
+  const newest = "n".repeat(2400);
+  feedAgentMessage(accumulator, "Oldest");
+  feedAgentMessage(accumulator, middle);
+  feedAgentMessage(accumulator, newest);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false }), [middle, newest]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), [middle, newest]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+
+  const tail = "t".repeat(3999);
+  feedAgentMessage(accumulator, `Head ${tail}`);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), [`…${tail}`]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+
+  feedAgentMessage(accumulator, "Another oversized message");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false, maxTotalChars: 0 }), []);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ maxTotalChars: 1 }), ["…"]);
+
+  feedAgentMessage(accumulator, "Omitted by the zero cap");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ maxTotalChars: 0 }), []);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+});
+
 test("reset-card filter recognizes Traditional Chinese and permits explicit negation", () => {
   for (const blocked of ["Run /usage", "請點擊使用重置", "請兌換配額重設卡", "Redeem a quota reset card",
     "Do not run /usage. Then click the reset card."]) {
@@ -281,6 +356,8 @@ test("clean summaries use the output file, keep running responses minimal, and c
   assert.equal(complete.status, "completed", complete.error);
   assert.equal(complete.log_path.endsWith(".log"), true);
   assert.equal(complete.final_message, "Authoritative final output");
+  assert.deepEqual(complete.new_messages, ["Earlier assistant text"]);
+  assert.equal(Object.hasOwn(tasks.getStatus(complete.task_id), "new_messages"), false);
   assert.equal(complete.recent_output, "Earlier assistant text");
   assert.equal(Object.hasOwn(complete, "warnings"), false);
   assert.equal(Object.hasOwn(complete, "recent_commands"), false);
@@ -290,19 +367,33 @@ test("clean summaries use the output file, keep running responses minimal, and c
   assert.equal(failed.error, "A real failure");
   assert.equal(failed.final_message, undefined);
   assert.equal(failed.recent_output, "An earlier assistant update");
+  assert.deepEqual(failed.new_messages, ["An earlier assistant update"]);
   const started = await run("COMMAND", { waitSeconds: 0 });
   assert.equal(started.status, "running");
   assert.equal(Object.hasOwn(started, "recent_output"), false);
+  assert.equal(Object.hasOwn(started, "new_messages"), false);
   assert.equal(Object.hasOwn(started, "final_message"), false);
   assert.equal(Object.hasOwn(started, "log_path"), false);
   assert.equal(Object.hasOwn(started, "next_hint"), false);
   assert.equal(Object.hasOwn(started, "cwd"), false);
   const cmdLog = path.join(logDir, `${started.task_id}.log`);
   await until(() => fs.existsSync(cmdLog) && fs.readFileSync(cmdLog, "utf8").includes("o".repeat(800)));
+  const running = await tasks.waitForTask(started.task_id, 0);
+  assert.equal(running.status, "running");
+  assert.equal(Object.hasOwn(running, "new_messages"), false);
+  assert.equal(Object.hasOwn(running, "recent_output"), false);
   const cancelled = await tasks.cancelTask(started.task_id);
   assert.equal(cancelled.status, "cancelled", cancelled.error);
   assert.equal(cancelled.final_message, undefined);
   assert.equal(cancelled.recent_output.length, 800);
+  assert.equal(Object.hasOwn(cancelled, "new_messages"), false);
+
+  const active = await run("LONG", { waitSeconds: 0 });
+  await until(() => tasks.getStatus(active.task_id).new_messages?.length);
+  const cancelledWithMessage = await tasks.cancelTask(active.task_id);
+  assert.equal(cancelledWithMessage.status, "cancelled");
+  assert.deepEqual(cancelledWithMessage.new_messages, ["Long run is working"]);
+  assert.equal(Object.hasOwn(tasks.getStatus(active.task_id), "new_messages"), false);
 });
 
 test("split stderr, structured quota errors, and cleanup failures preserve rate_limited status", { timeout: 30000 }, async (t) => {
@@ -641,6 +732,60 @@ function connectMcp(t, dir) {
   return { init, call, output, response, request, messages, cancel: (requestId) =>
     send("notifications/cancelled", { requestId, reason: "regression" }) };
 }
+
+test("MCP status peeks at conversational snapshots and wait consumes them through completion", { timeout: 45000 }, async (t) => {
+  const dir = scratch(t);
+  const mcp = connectMcp(t, dir);
+  await mcp.init();
+  const started = await mcp.output(mcp.call("codex_run", { prompt: "CONVERSATION", cwd: dir, wait_seconds: 0 }));
+  assert.equal(started.status, "running");
+
+  const task_id = started.task_id;
+  const status = () => mcp.output(mcp.call("codex_status", { task_id }));
+  const poll = () => mcp.output(mcp.call("codex_wait", { task_id, wait_seconds: 0 }));
+  const advance = (stage) => fs.writeFileSync(path.join(dir, `conversation-${stage}`), "");
+  const logPath = path.join(dir, "mcp-logs", `${task_id}.log`);
+  const waitForLog = (text) => until(() => fs.existsSync(logPath) && fs.readFileSync(logPath, "utf8").includes(text));
+
+  await waitForLog("Stderr text");
+  const firstPeek = await until(async () => {
+    const summary = await status();
+    return summary.new_messages?.includes("I found") && summary;
+  });
+  const firstMessages = ["I started checking the results.", "I found"];
+  assert.deepEqual(firstPeek.new_messages, firstMessages);
+  const [listed] = await mcp.output(mcp.call("codex_status", {}));
+  assert.deepEqual(listed.new_messages, firstMessages);
+  const firstPoll = await poll();
+  assert.equal(firstPoll.status, "running");
+  assert.deepEqual(firstPoll.new_messages, firstMessages);
+  assert.equal(Object.hasOwn(firstPoll, "recent_output"), false);
+  assert.equal(Object.hasOwn(await poll(), "new_messages"), false);
+
+  const revisedText = "I found the discrepancy.";
+  advance("update");
+  await waitForLog(revisedText);
+  assert.deepEqual((await poll()).new_messages, [revisedText]);
+
+  advance("complete");
+  await waitForLog(JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: revisedText, id: "stream" } }));
+  const unchanged = await poll();
+  assert.equal(unchanged.status, "running");
+  assert.equal(Object.hasOwn(unchanged, "new_messages"), false);
+
+  advance("finish");
+  const terminalPeek = await until(async () => {
+    const summary = await status();
+    return summary.status === "completed" && summary;
+  });
+  assert.equal(terminalPeek.final_message, "Final summary");
+  assert.deepEqual(terminalPeek.new_messages, ["Mid-turn update"]);
+  const terminal = await poll();
+  assert.equal(terminal.status, "completed");
+  assert.equal(terminal.final_message, "Final summary");
+  assert.deepEqual(terminal.new_messages, ["Mid-turn update"]);
+  assert.equal(Object.hasOwn(await poll(), "new_messages"), false);
+});
 
 test("MCP stdio sends periodic progress and request cancellation preserves existing tasks but stops unreturned launches",
   { timeout: 70000 }, async (t) => {
