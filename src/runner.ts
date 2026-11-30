@@ -3,12 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { finished } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
 import {
   CodexInvocation,
   SandboxMode,
   ServerConfig,
   resolveCodexInvocation,
 } from "./config.js";
+import { canLaunchForegroundTerminal, defaultForegroundLauncher, ForegroundSession, type ForegroundLauncher } from "./foreground.js";
 import { detectRateLimit, isBenignConfigWarning, validatePromptNoResetCard } from "./guards.js";
 import { captureGitSnapshot, collectGitSummary, findGitRoot, GitSnapshot } from "./git.js";
 import { CodexEventAccumulator, TokenUsage } from "./jsonl.js";
@@ -25,6 +27,7 @@ export interface RunCodexOptions {
   model?: string;
   reasoningEffort?: string;
   waitSeconds?: number;
+  foreground?: boolean;
   worktree?: boolean;
   addDirs?: string[];
   images?: string[];
@@ -42,6 +45,7 @@ export interface ReviewCodexOptions {
   model?: string;
   reasoningEffort?: string;
   waitSeconds?: number;
+  foreground?: boolean;
   worktree?: boolean;
   skipGitRepoCheck?: boolean;
 }
@@ -58,6 +62,7 @@ export interface SteerCodexOptions {
   model?: string;
   reasoningEffort?: string;
   waitSeconds?: number;
+  foreground?: boolean;
   worktree?: boolean;
   images?: string[];
   skipGitRepoCheck?: boolean;
@@ -137,6 +142,7 @@ export function tomlQuote(value: string): string {
 interface CommandOptions {
   mode: RunMode;
   cwd: string;
+  foreground?: boolean;
   model?: string;
   reasoningEffort?: string;
   sandbox?: SandboxMode;
@@ -311,6 +317,7 @@ interface InternalTask {
   gitDiffStat?: string;
   git?: GitLease;
   accumulator: CodexEventAccumulator;
+  foreground?: ForegroundSession;
   process?: CodexChild;
   processClosed?: boolean;
   done: Promise<void>;
@@ -322,11 +329,16 @@ export class CodexTaskManager {
   private readonly invocation: CodexInvocation;
   private readonly tasks = new Map<string, InternalTask>();
   private readonly queues = new Set<CodexChild>();
+  private readonly foregroundStarts = new Set<Promise<ForegroundSession | undefined>>();
   private readonly steerLocks = new Map<string, Promise<void>>();
   private readonly gitLeases = new Set<GitLease>();
   private shuttingDown = false;
 
-  constructor(private readonly config: ServerConfig, customInvocation?: CodexInvocation) {
+  constructor(
+    private readonly config: ServerConfig,
+    customInvocation?: CodexInvocation,
+    private readonly foregroundLauncher?: ForegroundLauncher,
+  ) {
     this.invocation = customInvocation ?? resolveCodexInvocation(config);
     assertArgv([this.invocation.command, ...this.invocation.prefixArgs]);
   }
@@ -409,7 +421,7 @@ export class CodexTaskManager {
 
   private async wait(task: InternalTask, seconds: number, signal?: AbortSignal): Promise<TaskSummary> {
     signal?.throwIfAborted();
-    if (task.status === "running" && seconds > 0) {
+    if (task.finishedAt === undefined && seconds > 0) {
       const abortTimer = new AbortController();
       const abort = () => abortTimer.abort(signal?.reason);
       signal?.addEventListener("abort", abort, { once: true });
@@ -467,7 +479,7 @@ export class CodexTaskManager {
     const queue = options.mode === "queue";
     if (queue && (options.sandbox || options.model || options.reasoningEffort ||
         options.waitSeconds !== undefined || options.worktree || options.images?.length ||
-        options.skipGitRepoCheck !== undefined)) {
+        options.skipGitRepoCheck !== undefined || options.foreground !== undefined)) {
       throw new Error("Queue mode only accepts text and queue_resume. It uses the saved session settings.");
     }
     if (!queue && options.queueResume !== undefined) {
@@ -511,6 +523,7 @@ export class CodexTaskManager {
         sandbox: options.sandbox ?? tracked?.options.sandbox,
         model: options.model?.trim() || tracked?.options.model,
         reasoningEffort: options.reasoningEffort?.trim() || tracked?.options.reasoningEffort,
+        foreground: options.foreground ?? tracked?.options.foreground,
       });
       // Validate the command before interrupting the current task.
       buildCodexArgs({ ...plan, lastMessagePath: this.config.logDir });
@@ -650,10 +663,14 @@ export class CodexTaskManager {
 
   async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
+    const tasks = [...this.tasks.values()];
+    for (const task of tasks) task.foreground?.closeIfUnconnected();
     const results = await Promise.allSettled([
-      ...[...this.tasks.values()].map((task) => this.stopTask(task, "cancelled", "MCP server shut down.")),
+      ...tasks.map((task) => this.stopTask(task, "cancelled", "MCP server shut down.")),
       ...[...this.queues].map((child) => child.stop()),
+      ...[...this.foregroundStarts].map(async (start) => (await start)?.close()),
     ]);
+    await Promise.all(tasks.map((task) => task.foreground?.close()));
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     if (errors.length) throw new AggregateError(errors, "Some Codex processes could not be stopped.");
   }
@@ -709,9 +726,29 @@ export class CodexTaskManager {
     const logClosed = finished(log).catch(() => {});
 
     const git = await this.beginGitLease(options);
+    const useForeground = options.foreground ?? this.config.defaultForeground;
+    const title = `Codex CLI — ${id}`;
+    const handshakePath = path.join(this.config.logDir, `${id}.viewer.json`);
     try {
       this.ensureCanLaunch(signal);
+      if (useForeground && (this.foregroundLauncher || canLaunchForegroundTerminal())) {
+        const start = ForegroundSession.start({
+          handshakePath,
+          title,
+          autoClose: this.config.foregroundAutoClose,
+          autoCloseDelaySeconds: this.config.foregroundAutoCloseDelaySeconds,
+          onEarlyClose: () => {
+            if (this.config.foregroundCloseCancelsTask) {
+              void this.stopTask(task, "cancelled", "Cancelled because the foreground viewer window was closed.").catch(() => {});
+            }
+          },
+        }).catch(() => undefined);
+        this.foregroundStarts.add(start);
+        task.foreground = await start.finally(() => this.foregroundStarts.delete(start));
+        this.ensureCanLaunch(signal);
+      }
     } catch (error) {
+      await task.foreground?.close();
       if (git) this.gitLeases.delete(git);
       log.end();
       await logClosed;
@@ -720,6 +757,16 @@ export class CodexTaskManager {
     }
     task.git = git;
     this.tasks.set(id, task);
+
+    const foreground = task.foreground;
+    if (foreground) {
+      foreground.writeHeader({ id, ...options });
+      const launch = this.foregroundLauncher ?? defaultForegroundLauncher;
+      void Promise.resolve().then(() => launch({
+        handshakePath, title, viewerScriptPath: fileURLToPath(new URL("./viewer.js", import.meta.url)),
+        nodePath: process.execPath,
+      })).then((launched) => { if (!launched) return foreground.close(); }, () => foreground.close());
+    }
 
     try {
       const child = new CodexChild(this.invocation, built.args, options.cwd);
@@ -753,11 +800,16 @@ export class CodexTaskManager {
     };
     readLines(child.child.stdout, (line) => {
       const event = task.accumulator.feedLine(line);
+      task.foreground?.handleJsonlEvent(event);
       if (event.rateLimited) limit(event.rateLimitReason ?? "Quota or rate limit reached");
     }, write);
     readLines(child.child.stderr, (line) => {
       const match = detectRateLimit(line, this.config.extraRateLimitPatterns);
-      if (match.matched) limit(match.reason ?? line);
+      if (match.matched) {
+        const diagnostic = match.reason ?? line;
+        task.foreground?.handleStderrLine(diagnostic);
+        limit(diagnostic);
+      }
       if (!isBenignConfigWarning(line)) task.accumulator.recordCommandOutput(line);
     }, (chunk) => write(`[stderr] ${chunk}`));
   }
@@ -843,7 +895,20 @@ export class CodexTaskManager {
     } finally {
       if (task.git) this.gitLeases.delete(task.git);
       await fs.promises.unlink(task.lastMessagePath).catch(() => {});
-      task.finishedAt = Date.now();
+      const finishedAt = Date.now();
+      if (task.foreground) {
+        await task.foreground.finish({
+          status: task.status as CompletedTaskSummary["status"],
+          elapsed_ms: finishedAt - task.startedAt,
+          token_usage: task.accumulator.tokenUsage,
+          changed_files: task.changedFiles,
+          final_message: task.finalMessage,
+          log_path: task.logPath,
+          error: task.error,
+        });
+        task.foreground = undefined;
+      }
+      task.finishedAt = finishedAt;
       task.resolveDone();
       this.evictOldTasks();
       void this.pruneOldLogs().catch(() => {});

@@ -12,6 +12,7 @@ export interface ParsedLineOutcome {
   rateLimited: boolean;
   rateLimitReason?: string;
   sessionId?: string;
+  event?: Record<string, unknown>;
 }
 
 interface AgentMessage {
@@ -102,6 +103,10 @@ export class CodexEventAccumulator {
     }
 
     this.eventCount += 1;
+    return { ...this.feedEvent(event), event };
+  }
+
+  private feedEvent(event: Record<string, unknown>): ParsedLineOutcome {
     const type = typeof event.type === "string" ? event.type : "";
 
     if (type === "thread.started") {
@@ -188,18 +193,7 @@ export class CodexEventAccumulator {
       }
 
       if (itemType === "file_change" && type === "item.completed" && item.status !== "failed") {
-        const changes = Array.isArray(item.changes) ? item.changes : [];
-        for (const entry of changes) {
-          if (entry && typeof entry === "object") {
-            const p = (entry as Record<string, unknown>).path;
-            if (typeof p === "string" && p.trim()) {
-              this.changedFiles.add(p);
-            }
-          }
-        }
-        if (typeof item.path === "string" && item.path.trim()) {
-          this.changedFiles.add(item.path);
-        }
+        for (const file of extractChangedPaths(item)) this.changedFiles.add(file);
         this.lastActivity = `edited files (${this.changedFiles.size} touched)`;
         return { rateLimited: false };
       }
@@ -286,7 +280,7 @@ function collectErrorFields(obj: Record<string, unknown>, parts: string[], seen:
   }
 }
 
-function extractErrorDiagnostic(obj: Record<string, unknown>): string {
+export function extractErrorDiagnostic(obj: Record<string, unknown>): string {
   const parts: string[] = [];
   collectErrorFields(obj, parts, new Set());
   return parts.join(" ");
@@ -297,7 +291,7 @@ function truncateOutput(text: string): string {
   return cleaned.length > 800 ? `…${cleaned.slice(-799)}` : cleaned;
 }
 
-function extractMessageText(item: Record<string, unknown>): string {
+export function extractMessageText(item: Record<string, unknown>): string {
   if (typeof item.text === "string") {
     return item.text;
   }
@@ -313,7 +307,20 @@ function extractMessageText(item: Record<string, unknown>): string {
   return "";
 }
 
-function asOptionalNumber(val: unknown): number | undefined {
+export function extractChangedPaths(item: Record<string, unknown>): string[] {
+  const changes = Array.isArray(item.changes) ? item.changes : [];
+  const paths: string[] = [];
+  for (const entry of changes) {
+    if (entry && typeof entry === "object") {
+      const file = (entry as Record<string, unknown>).path;
+      if (typeof file === "string" && file.trim()) paths.push(file);
+    }
+  }
+  if (typeof item.path === "string" && item.path.trim()) paths.push(item.path);
+  return paths;
+}
+
+export function asOptionalNumber(val: unknown): number | undefined {
   return typeof val === "number" && Number.isFinite(val) ? val : undefined;
 }
 

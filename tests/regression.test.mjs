@@ -3,6 +3,7 @@ import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import { once } from "node:events";
 import { createRequire, syncBuiltinESMExports } from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -14,7 +15,8 @@ const project = path.resolve(
   process.env.AGENT_CODEXCLI_PROJECT ?? fileURLToPath(new URL("..", import.meta.url))
 );
 const fromDist = (file) => import(pathToFileURL(path.join(project, "dist", file)));
-const { findOnAbsolutePath, getPackageVersion, loadConfig, resolveCodexInvocation, resolveGitExecutable } = await fromDist("config.js");
+const { findOnAbsolutePath, getPackageVersion, loadConfig, parseBooleanSetting, resolveCodexInvocation, resolveGitExecutable } = await fromDist("config.js");
+const { canLaunchForegroundTerminal, defaultForegroundLauncher, ForegroundSession } = await fromDist("foreground.js");
 const { detectRateLimit, validatePromptNoResetCard } = await fromDist("guards.js");
 const { CodexEventAccumulator } = await fromDist("jsonl.js");
 const { captureGitSnapshot, collectGitSummary, findGitRoot } = await fromDist("git.js");
@@ -45,10 +47,12 @@ function scratch(t) {
   return dir;
 }
 
-function manager(t, envOverrides = {}, invocation = { command: process.execPath, prefixArgs: [fake] }) {
+function manager(t, envOverrides = {}, foregroundLauncher) {
   const dir = scratch(t);
   const logDir = path.join(dir, "log");
-  const tasks = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir, ...envOverrides }), invocation);
+  const tasks = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir, CODEX_FOREGROUND: "0", ...envOverrides }), {
+    command: process.execPath, prefixArgs: [fake],
+  }, foregroundLauncher);
   cleanup(t, () => tasks.shutdownAll());
   return { tasks, dir, logDir, run: (prompt, options = {}) => tasks.run({
     prompt, cwd: dir, sandbox: "read-only", waitSeconds: 12, ...options,
@@ -84,6 +88,26 @@ function assertTreeExited(output) {
   assertExited(Number(pids[2]));
 }
 
+function viewerLauncher(t) {
+  const viewers = [];
+  const launch = ({ nodePath, viewerScriptPath, handshakePath }) => {
+    const child = spawn(nodePath, [viewerScriptPath, handshakePath], {
+      windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+    });
+    const viewer = { child, handshakePath, output: "", stderr: "", closed: false, close: once(child, "close") };
+    child.stdout.setEncoding("utf8").on("data", (chunk) => { viewer.output += chunk; });
+    child.stderr.setEncoding("utf8").on("data", (chunk) => { viewer.stderr += chunk; });
+    child.once("close", () => { viewer.closed = true; });
+    viewers.push(viewer);
+    cleanup(t, async () => {
+      if (!viewer.closed) child.kill();
+      await viewer.close;
+    });
+    return once(child, "spawn").then(() => true);
+  };
+  return { launch, viewers };
+}
+
 test("configuration separates initial and poll defaults, inherits model settings, uses private log dir, and clamps overrides", () => {
   const defaults = loadConfig({});
   assert.equal(defaults.defaultModel, undefined);
@@ -92,6 +116,10 @@ test("configuration separates initial and poll defaults, inherits model settings
   assert.equal(defaults.disableResetCardGuard, false);
   assert.equal(defaults.defaultWaitSeconds, 300);
   assert.equal(defaults.defaultPollWaitSeconds, 180);
+  assert.equal(defaults.defaultForeground, true);
+  assert.equal(defaults.foregroundAutoClose, false);
+  assert.equal(defaults.foregroundAutoCloseDelaySeconds, 8);
+  assert.equal(defaults.foregroundCloseCancelsTask, true);
   assert.equal(defaults.maxConcurrentTasks, 8);
   assert.equal(defaults.maxLogFiles, 100);
   assert.equal(defaults.logDir.endsWith(path.join("agent-codexcli", "logs")), true);
@@ -104,6 +132,10 @@ test("configuration separates initial and poll defaults, inherits model settings
     CODEX_DISABLE_RESET_CARD_GUARD: "1",
     CODEX_DEFAULT_WAIT_SECONDS: "-2",
     CODEX_DEFAULT_POLL_WAIT_SECONDS: "999",
+    CODEX_FOREGROUND: "0",
+    CODEX_FOREGROUND_AUTO_CLOSE: "1",
+    CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "15",
+    CODEX_FOREGROUND_CLOSE_CANCELS_TASK: "0",
     CODEX_MAX_CONCURRENT_TASKS: "0",
     CODEX_MAX_LOG_FILES: "25",
   });
@@ -113,16 +145,203 @@ test("configuration separates initial and poll defaults, inherits model settings
   assert.equal(overrides.disableResetCardGuard, true);
   assert.equal(overrides.defaultWaitSeconds, 0);
   assert.equal(overrides.defaultPollWaitSeconds, 600);
+  assert.equal(overrides.defaultForeground, false);
+  assert.equal(overrides.foregroundAutoClose, true);
+  assert.equal(overrides.foregroundAutoCloseDelaySeconds, 15);
+  assert.equal(overrides.foregroundCloseCancelsTask, false);
+  assert.equal(loadConfig({ CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "-1" }).foregroundAutoCloseDelaySeconds, 0);
+  assert.equal(loadConfig({ CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "99" }).foregroundAutoCloseDelaySeconds, 60);
+  for (const value of ["1", "TRUE", " yes ", "on"]) assert.equal(parseBooleanSetting(value, false), true);
+  for (const value of ["0", "FALSE", " no ", "off"]) assert.equal(parseBooleanSetting(value, true), false);
+  assert.equal(parseBooleanSetting("invalid", true), true);
+  assert.equal(parseBooleanSetting(undefined, false), false);
   assert.equal(overrides.maxConcurrentTasks, 1);
   assert.equal(overrides.maxLogFiles, 25);
   assert.equal(loadConfig({ CODEX_DEFAULT_SANDBOX: "invalid" }).defaultSandbox, "workspace-write");
   assert.equal(loadConfig({ CODEX_DISABLE_RESET_CARD_GUARD: "true" }).disableResetCardGuard, true);
 });
 
+test("foreground viewer displays live events and exits immediately after completion when configured", { timeout: 20000 }, async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { run, tasks, dir } = manager(t, {
+    CODEX_FOREGROUND: "1", CODEX_FOREGROUND_AUTO_CLOSE: "1", CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "0",
+  }, launch);
+  const started = await run("VIEWER", { waitSeconds: 0 });
+  const viewer = viewers[0];
+  await until(() => viewer.output.includes("Viewer progress"));
+  assert.equal(tasks.getStatus(started.task_id).status, "running");
+  assert.equal(fs.existsSync(viewer.handshakePath), false);
+  assert.ok(viewer.handshakePath.endsWith(`${started.task_id}.viewer.json`));
+  assert.match(viewer.output, /Task: codex_.*\r?\nMode: exec\r?\nCWD: /);
+  assert.match(viewer.output, /\[Session\] session-test/);
+  assert.match(viewer.output, /\[Cmd\] check files/);
+  assert.match(viewer.output, /\[Cmd exit=2\] check files\r?\ncommand failed/);
+  assert.match(viewer.output, /\[Files\] notes\.txt/);
+  assert.match(viewer.output, /\[Codex\]\r?\nViewer progress/);
+  assert.doesNotMatch(viewer.output, /unrecognized configuration settings/);
+  fs.writeFileSync(path.join(dir, "conversation-viewer-finish"), "");
+  const finished = await tasks.waitForTask(started.task_id, 12);
+  assert.equal(finished.status, "completed", finished.error);
+  assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+  assert.match(viewer.output, /Status: completed\r?\nElapsed: .*s\r?\nTokens: input 7, output 3/);
+  assert.match(viewer.output, /Changed files: notes\.txt\r?\nLog path: /);
+  assert.equal(viewer.output.match(/Viewer finished/g)?.length, 1);
+  assert.doesNotMatch(viewer.output, /Final message:/);
+  assertExited(viewer.child.pid);
+});
+
+test("a window close cancels the entire Codex process tree by default", { timeout: 20000 }, async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { run, tasks } = manager(t, {}, launch);
+  const started = await run("TREE", { foreground: true, waitSeconds: 0 });
+  const viewer = viewers[0];
+  await until(() => /root:\d+ leaf:\d+/.test(viewer.output));
+  assert.equal(viewer.child.kill(), true);
+  await viewer.close;
+  const cancelled = await tasks.waitForTask(started.task_id, 15);
+  assert.equal(cancelled.status, "cancelled", cancelled.error);
+  assert.match(cancelled.error, /foreground viewer window was closed/);
+  assertTreeExited(viewer.output);
+  assertExited(viewer.child.pid);
+});
+
+test("disabling close cancellation lets Codex finish after its viewer is killed", { timeout: 20000 }, async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { run, tasks, dir } = manager(t, { CODEX_FOREGROUND: "1", CODEX_FOREGROUND_CLOSE_CANCELS_TASK: "0" }, launch);
+  const started = await run("VIEWER", { waitSeconds: 0 });
+  const viewer = viewers[0];
+  await until(() => viewer.output.includes("Viewer progress"));
+  assert.equal(viewer.child.kill(), true);
+  await viewer.close;
+  assert.equal(tasks.getStatus(started.task_id).status, "running");
+  fs.writeFileSync(path.join(dir, "conversation-viewer-finish"), "");
+  const completed = await tasks.waitForTask(started.task_id, 12);
+  assert.equal(completed.status, "completed", completed.error);
+  assert.equal(completed.final_message, "Viewer finished");
+  assertExited(viewer.child.pid);
+});
+
+test("foreground false suppresses the configured default and is inherited across interrupt steer", async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { run, tasks, dir, logDir } = manager(t, { CODEX_FOREGROUND: "1" }, launch);
+  const started = await run("FAST", { foreground: false });
+  assert.equal(started.status, "completed");
+  const resumed = await tasks.steer({ taskId: started.task_id, prompt: "FAST", waitSeconds: 12 });
+  assert.equal(resumed.status, "completed");
+  assert.equal((await tasks.review({ cwd: dir, foreground: false, waitSeconds: 12 })).status, "completed");
+  assert.equal(viewers.length, 0);
+  assert.equal(fs.readdirSync(logDir).some((file) => file.endsWith(".viewer.json")), false);
+});
+
+test("the viewer stays open after a fast review and exits on Enter", { timeout: 20000 }, async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { tasks, dir } = manager(t, {}, launch);
+  const result = await tasks.review({ cwd: dir, foreground: true, waitSeconds: 12 });
+  assert.equal(result.status, "completed", result.error);
+  const viewer = viewers[0];
+  await until(() => viewer.output.includes("Press Enter or close this window to exit."));
+  assert.match(viewer.output, /Final message:\r?\nAuthoritative final output/);
+  assert.equal(viewer.closed, false);
+  viewer.child.stdin.write("\n");
+  assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+  assertExited(viewer.child.pid);
+});
+
+test("the viewer auto-closes after its countdown with stdin already at EOF", { timeout: 15000 }, async (t) => {
+  const { launch, viewers } = viewerLauncher(t);
+  const { run } = manager(t, {
+    CODEX_FOREGROUND: "1", CODEX_FOREGROUND_AUTO_CLOSE: "1", CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "1",
+  }, launch);
+  const result = run("FAST", { waitSeconds: 0 });
+  assert.equal((await result).status, "running");
+  const viewer = viewers[0];
+  viewer.child.stdin.end();
+  await until(() => viewer.output.includes("Auto-closing in 1s..."));
+  assert.equal(viewer.closed, false);
+  assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+  assertExited(viewer.child.pid);
+});
+
+test("CI, Linux headless sessions, and launcher failures fall back to background", async (t) => {
+  assert.equal(canLaunchForegroundTerminal({ CI: "TrUe", DISPLAY: ":0" }, "linux"), false);
+  assert.equal(canLaunchForegroundTerminal({ CI: "1" }, "win32"), false);
+  assert.equal(canLaunchForegroundTerminal({}, "linux"), false);
+  assert.equal(canLaunchForegroundTerminal({ DISPLAY: ":0" }, "linux"), true);
+  assert.equal(canLaunchForegroundTerminal({ WAYLAND_DISPLAY: "wayland-0" }, "linux"), true);
+  assert.equal(canLaunchForegroundTerminal({}, "win32"), true);
+  assert.equal(canLaunchForegroundTerminal({}, "darwin"), true);
+  assert.equal(await defaultForegroundLauncher({}, { CI: "true" }), false);
+
+  for (const launcher of [() => false, () => { throw new Error("terminal unavailable"); }, async () => {
+    throw new Error("terminal launch rejected");
+  }]) {
+    let handshakePath;
+    const { run } = manager(t, { CODEX_FOREGROUND: "1" }, (spec) => {
+      handshakePath = spec.handshakePath;
+      assert.ok(fs.existsSync(handshakePath));
+      return launcher();
+    });
+    const completed = await run("FAST");
+    assert.equal(completed.status, "completed", completed.error);
+    assert.ok(handshakePath);
+    assert.equal(fs.existsSync(handshakePath), false);
+  }
+});
+
+test("foreground IPC rejects bad auth, delivers buffered completion to a late viewer, and closes its listener",
+  { timeout: 15000 }, async (t) => {
+    const handshakePath = path.join(scratch(t), "viewer.json");
+    let earlyCloses = 0;
+    const session = await ForegroundSession.start({
+      handshakePath, title: "Regression", autoClose: true, autoCloseDelaySeconds: 0,
+      onEarlyClose: () => { earlyCloses++; },
+    });
+    cleanup(t, () => session.close());
+    if (process.platform !== "win32") assert.equal(fs.statSync(handshakePath).mode & 0o777, 0o600);
+    const { port, token } = JSON.parse(fs.readFileSync(handshakePath, "utf8"));
+    assert.match(token, /^[0-9a-f]{64}$/);
+    const invalid = net.createConnection({ host: "127.0.0.1", port });
+    cleanup(t, () => invalid.destroy());
+    invalid.on("error", () => {});
+    const invalidClosed = new Promise((resolve) => invalid.once("close", resolve));
+    invalid.once("connect", () => invalid.write('{"type":"auth","token":"wrong"}\n'));
+    await invalidClosed;
+    assert.equal(earlyCloses, 0);
+
+    session.writeHeader({ id: "late-viewer", cwd: project, mode: "exec" });
+    const done = session.finish({ status: "completed", elapsed_ms: 100, log_path: "late.log" });
+    const { launch, viewers } = viewerLauncher(t);
+    await launch({ handshakePath, nodePath: process.execPath, viewerScriptPath: path.join(project, "dist", "viewer.js") });
+    await done;
+    const viewer = viewers[0];
+    assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+    assert.match(viewer.output, /Task: late-viewer[\s\S]*Status: completed/);
+    assert.equal(earlyCloses, 0);
+    assert.equal(fs.existsSync(handshakePath), false);
+    const probe = net.createConnection({ host: "127.0.0.1", port });
+    cleanup(t, () => probe.destroy());
+    const [error] = await once(probe, "error");
+    assert.equal(error.code, "ECONNREFUSED");
+  });
+
+test("shutdown cleans up foreground IPC when the launched viewer never connects", { timeout: 12000 }, async (t) => {
+  let handshakePath;
+  const { run, tasks } = manager(t, { CODEX_FOREGROUND: "1" }, (spec) => {
+    handshakePath = spec.handshakePath;
+    return true;
+  });
+  const started = await run("LONG", { waitSeconds: 0 });
+  assert.ok(fs.existsSync(handshakePath));
+  await tasks.shutdownAll();
+  assert.equal(tasks.getStatus(started.task_id).status, "cancelled");
+  assert.equal(fs.existsSync(handshakePath), false);
+});
+
 test("launch and poll use their distinct configured budgets when wait_seconds is omitted", async (t) => {
   const dir = scratch(t);
   const taskManager = new CodexTaskManager(loadConfig({
     CODEX_LOG_DIR: path.join(dir, "logs"),
+    CODEX_FOREGROUND: "0",
     CODEX_DEFAULT_WAIT_SECONDS: "0",
     CODEX_DEFAULT_POLL_WAIT_SECONDS: "1",
   }), { command: process.execPath, prefixArgs: [fake] });
@@ -432,6 +651,11 @@ test("split stderr, structured quota errors, and cleanup failures preserve rate_
 
 test("queue values survive CLI parsing and live queue rate-limit abort kills the tree", { timeout: 30000 }, async (t) => {
   const { tasks, dir } = manager(t);
+  for (const foreground of [true, false]) {
+    await assert.rejects(tasks.steer({
+      mode: "queue", cwd: dir, sessionId: "session-test", prompt: "Follow up", foreground,
+    }), /Queue mode only accepts/);
+  }
   const queued = await tasks.steer({ mode: "queue", cwd: dir, sessionId: "-thread", prompt: "-follow up" });
   assert.equal(queued.status, "queued", queued.error);
   assert.match(queued.next_hint, /independently/);
@@ -562,7 +786,7 @@ test("concurrency limit, log retention, pre-spawn log checks, and spawn errors s
   fs.mkdirSync(logDir);
   assert.equal((await run("FAST")).status, "completed");
 
-  const broken = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir }), {
+  const broken = new CodexTaskManager(loadConfig({ CODEX_LOG_DIR: logDir, CODEX_FOREGROUND: "0" }), {
     command: path.join(dir, "missing-executable"), prefixArgs: [],
   });
   assert.equal((await broken.run({ cwd: dir, sandbox: "read-only", prompt: "FAST" })).status, "failed");
@@ -683,6 +907,7 @@ function connectMcp(t, dir) {
   const child = spawn(process.execPath, [path.join(project, "dist", "index.js")], {
     cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: {
       ...process.env, CODEX_CLI_PATH: fake, CODEX_LOG_DIR: path.join(dir, "mcp-logs"),
+      CODEX_FOREGROUND: "0",
       CODEX_DEFAULT_WAIT_SECONDS: "300", CODEX_DEFAULT_POLL_WAIT_SECONDS: "180",
     },
   });
@@ -795,6 +1020,16 @@ test("MCP stdio sends periodic progress and request cancellation preserves exist
     const names = await mcp.response(mcp.request("tools/list", {}));
     assert.match(names.tools.find(({ name }) => name === "codex_run").description, /300/);
     assert.match(names.tools.find(({ name }) => name === "codex_wait").description, /180/);
+    for (const name of ["codex_run", "codex_review", "codex_steer"]) {
+      const tool = names.tools.find((item) => item.name === name);
+      assert.equal(tool.inputSchema.properties.foreground.type, "boolean");
+      assert.match(tool.description, /foreground/);
+    }
+    const queue = await mcp.response(mcp.call("codex_steer", {
+      mode: "queue", cwd: dir, session_id: "session-test", prompt: "Follow up", foreground: false,
+    }));
+    assert.equal(queue.isError, true);
+    assert.match(queue.content[0].text, /Queue mode only accepts/);
 
     const active = await mcp.output(mcp.call("codex_run", { prompt: "LONG", cwd: dir, wait_seconds: 0 }, 0));
     assert.equal(active.status, "running");

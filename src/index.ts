@@ -21,6 +21,8 @@ const defaultModelLabel = config.defaultModel
 const defaultEffortLabel = config.defaultReasoningEffort
   ? `"${config.defaultReasoningEffort}"`
   : "(inherited from ~/.codex/config.toml)";
+const foregroundDefault = `The default display is ${config.defaultForeground ? "a live foreground terminal when available" : "background execution"}. Override it with foreground=true or false.`;
+const ForegroundSchema = z.boolean().optional().describe(foregroundDefault);
 
 const SandboxSchema = z
   .enum(["workspace-write", "danger-full-access", "read-only"])
@@ -68,6 +70,7 @@ server.tool(
   `Run Codex CLI (Executor) on a task or continue an existing Codex session via session_id.
 Inherits ~/.codex/config.toml (model, reasoning effort, custom provider, auth, MCPs, plugins, notify), disables unbounded_connection_retries, and applies a best-effort reset-card prompt guard (opt out via CODEX_DISABLE_RESET_CARD_GUARD=1 or true).
 Defaults for new runs: model=${defaultModelLabel}, reasoning_effort=${defaultEffortLabel}, sandbox="${config.defaultSandbox}", wait_seconds=${config.defaultWaitSeconds}.
+${foregroundDefault}
 When session_id is provided and sandbox is omitted, saved session permissions are preserved instead of reapplying CODEX_DEFAULT_SANDBOX.
 Progress notifications are emitted every 15s when the client supplies a progressToken.
 If execution exceeds wait_seconds, returns status="running" with task_id so you can call codex_wait / codex_status / codex_cancel.
@@ -92,6 +95,7 @@ If status="rate_limited", STOP immediately and ask the user; never retry or trig
     sandbox: SandboxSchema.optional().describe(
       `Defaults to "${config.defaultSandbox}" (via CODEX_DEFAULT_SANDBOX) for new runs; omitted on resume to preserve saved session permissions unless explicitly set.`
     ),
+    foreground: ForegroundSchema,
     model: z
       .string()
       .min(1)
@@ -146,6 +150,7 @@ If status="rate_limited", STOP immediately and ask the user; never retry or trig
         model: args.model,
         reasoningEffort: args.reasoning_effort,
         waitSeconds: args.wait_seconds,
+        foreground: args.foreground,
         worktree: args.worktree,
         addDirs: args.add_dirs,
         images: args.images,
@@ -167,6 +172,7 @@ server.tool(
   "codex_review",
   `Run a code review with Codex CLI (\`codex exec review\`), read-only by default (accepts sandbox override).
 Defaults: sandbox="read-only", model=${defaultModelLabel}, reasoning_effort=${defaultEffortLabel}, wait_seconds=${config.defaultWaitSeconds}.
+${foregroundDefault}
 When model is specified (or CODEX_DEFAULT_MODEL is set), it also sets Codex's review_model override.
 If no review target (uncommitted/base/commit/prompt) is provided, defaults to uncommitted changes.
 Running and terminal summaries include new_messages when unread conversational text is available.`,
@@ -200,6 +206,7 @@ Running and terminal summaries include new_messages when unread conversational t
       .optional()
       .describe("Optional title displayed in the review summary (--title)."),
     sandbox: SandboxSchema.optional().describe('Defaults to "read-only" (accepts writable overrides if requested).'),
+    foreground: ForegroundSchema,
     model: z
       .string()
       .min(1)
@@ -241,6 +248,7 @@ Running and terminal summaries include new_messages when unread conversational t
         model: args.model,
         reasoningEffort: args.reasoning_effort,
         waitSeconds: args.wait_seconds,
+        foreground: args.foreground,
         worktree: args.worktree,
         skipGitRepoCheck: args.skip_git_repo_check,
       }, extra.signal));
@@ -310,7 +318,8 @@ server.tool(
   `Send a new or updated instruction to an in-progress or existing Codex session.
 Two modes:
 - "interrupt" (DEFAULT): Cancels the running Codex task (if active and session_id is known) and resumes the same session_id with the new prompt so Codex stops obsolete work right away. The new task's summary includes new_messages when unread conversational text is available.
-- "queue": Enqueues a follow-up independently via CLI arguments (subject to platform command-line length and process visibility limits) using saved session settings; rejects per-call model, reasoning_effort, and sandbox overrides. Use only when explicitly requested.
+- "queue": Enqueues a follow-up independently via CLI arguments (subject to platform command-line length and process visibility limits) using saved session settings; rejects per-call model, reasoning_effort, sandbox, and foreground overrides. Use only when explicitly requested.
+In interrupt mode, the replacement inherits a tracked task's foreground setting when provided. ${foregroundDefault}
 Applies the best-effort reset-card prompt guard unless CODEX_DISABLE_RESET_CARD_GUARD=1 or true.`,
   {
     prompt: z
@@ -355,6 +364,7 @@ Applies the best-effort reset-card prompt guard unless CODEX_DISABLE_RESET_CARD_
     worktree: z.boolean().optional().describe("Only supported if interrupt starts a new session."),
     images: z.array(z.string().min(1)).optional().describe("Optional image attachments for interrupt mode."),
     skip_git_repo_check: z.boolean().optional(),
+    foreground: z.boolean().optional().describe("Foreground display override for interrupt mode. Omit to inherit the tracked task's setting or use the server default."),
     queue_resume: z
       .boolean()
       .optional()
@@ -372,6 +382,7 @@ Applies the best-effort reset-card prompt guard unless CODEX_DISABLE_RESET_CARD_
         model: args.model,
         reasoningEffort: args.reasoning_effort,
         waitSeconds: args.wait_seconds,
+        foreground: args.foreground,
         worktree: args.worktree,
         images: args.images,
         skipGitRepoCheck: args.skip_git_repo_check,

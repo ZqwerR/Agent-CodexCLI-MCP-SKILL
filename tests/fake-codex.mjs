@@ -112,6 +112,18 @@ if (args[0] === "queue") {
         fs.writeFileSync("main-checkout.txt", "outside the managed worktree");
         emit({ type: "turn.completed", usage: {} });
         break;
+      case "VIEWER":
+        emit({ type: "item.started", item: { type: "command_execution", command: "check files" } });
+        emit({ type: "item.completed", item: {
+          type: "command_execution", command: "check files", exit_code: 2, aggregated_output: "command failed",
+        } });
+        emit({ type: "item.completed", item: { type: "file_change", changes: [{ path: "notes.txt" }] } });
+        message("Viewer progress");
+        await waitForConversationStage("viewer-finish");
+        message("Viewer finished");
+        fs.writeFileSync(args[args.indexOf("-o") + 1], "Viewer finished");
+        emit({ type: "turn.completed", usage: { input_tokens: 7, output_tokens: 3 } });
+        break;
       default:
         process.stderr.write("WARN rate-limit telemetry is disabled\n");
         message("Earlier assistant text");

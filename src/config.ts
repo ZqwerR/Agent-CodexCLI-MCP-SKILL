@@ -12,6 +12,10 @@ export interface ServerConfig {
   disableResetCardGuard: boolean;
   defaultWaitSeconds: number;
   defaultPollWaitSeconds: number;
+  defaultForeground: boolean;
+  foregroundAutoClose: boolean;
+  foregroundAutoCloseDelaySeconds: number;
+  foregroundCloseCancelsTask: boolean;
   maxTasks: number;
   maxConcurrentTasks: number;
   maxLogFiles: number;
@@ -49,6 +53,23 @@ function parseSandboxMode(raw: string | undefined, fallback: SandboxMode): Sandb
 function parseBooleanFlag(raw: string | undefined): boolean {
   const normalized = raw?.trim().toLowerCase();
   return normalized === "1" || normalized === "true";
+}
+
+export function parseBooleanSetting(raw: string | undefined, fallback: boolean): boolean {
+  switch (raw?.trim().toLowerCase()) {
+    case "1":
+    case "true":
+    case "yes":
+    case "on":
+      return true;
+    case "0":
+    case "false":
+    case "no":
+    case "off":
+      return false;
+    default:
+      return fallback;
+  }
 }
 
 function defaultLogDir(env: NodeJS.ProcessEnv): string {
@@ -94,6 +115,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     disableResetCardGuard,
     defaultWaitSeconds,
     defaultPollWaitSeconds,
+    defaultForeground: parseBooleanSetting(env.CODEX_FOREGROUND, true),
+    foregroundAutoClose: parseBooleanSetting(env.CODEX_FOREGROUND_AUTO_CLOSE, false),
+    foregroundAutoCloseDelaySeconds: parsePositiveInt(env.CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS, 8, 0, 60),
+    foregroundCloseCancelsTask: parseBooleanSetting(env.CODEX_FOREGROUND_CLOSE_CANCELS_TASK, true),
     maxTasks,
     maxConcurrentTasks,
     maxLogFiles,
