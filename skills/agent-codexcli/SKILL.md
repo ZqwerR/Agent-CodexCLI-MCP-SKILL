@@ -20,12 +20,12 @@ When operating with the `agent-codexcli` MCP server, the calling agent acts as t
 
 1. **Always pass an explicit `cwd`**: Provide the exact absolute path of the target workspace or repository.
 2. **Choose the right sandbox**:
-   - New `codex_run` tasks default to `workspace-write` (or `CODEX_DEFAULT_SANDBOX` if configured).
-   - Use `sandbox: "read-only"` for pure investigation, architecture analysis, or auditing (`codex_review` defaults to `read-only` independently of `CODEX_DEFAULT_SANDBOX`, though it accepts overrides when requested).
+   - New `codex_run` tasks use the configured sandbox, with `workspace-write` as the built-in default.
+   - Use `sandbox: "read-only"` for pure investigation, architecture analysis, or auditing. `codex_review` defaults to `read-only` and accepts a per-call override.
    - **Windows trusted-use note**: On Windows, `workspace-write` can break tool and command execution inside Codex CLI. In trusted repositories after troubleshooting `workspace-write` failures, opt in by passing `sandbox: "danger-full-access"` or setting `CODEX_DEFAULT_SANDBOX=danger-full-access`.
    - **Resuming sessions**: Omit `sandbox` on `codex_run(session_id=...)` unless you intentionally want to change permissions; omitting it preserves the session's saved sandbox permissions.
 3. **Model & reasoning effort inheritance**:
-   - Omit `model` and `reasoning_effort` by default so Codex inherits `~/.codex/config.toml` (or `CODEX_DEFAULT_MODEL` / `CODEX_DEFAULT_REASONING_EFFORT` if configured).
+   - Omit `model` and `reasoning_effort` by default to use the server configuration, which inherits `~/.codex/config.toml` when no override is configured.
    - Only override them when the user requests a different model/effort or a tiny mechanical check warrants a lighter setting. Note that `codex_review` applies explicit `model` overrides to `review_model` as well.
 4. **Reuse sessions (`session_id`) for iterative work**:
    - Capture `session_id` from `codex_run`'s response and pass it into follow-up `codex_run` calls for bug fixes, refinements, or follow-up tests in the same task (never start concurrent `codex_run` calls for the same active `session_id`).
@@ -33,11 +33,14 @@ When operating with the `agent-codexcli` MCP server, the calling agent acts as t
    - Pass `worktree: true` only on new `codex_run` sessions when parallelizing independent coding tasks in the same Git repo (`resume` and `review` do not support `--worktree`).
 5. **Polling & mid-flight steering**:
    - Poll directly via `codex_wait(task_id)` rather than wrapping polls in extra watcher subagents.
-   - While `status === "running"`, `codex_run` / `codex_wait` / `codex_status` intentionally return minimal metadata (`task_id`, `status`, `session_id`, `elapsed_ms`). Call `codex_wait(task_id)` until the task reaches a terminal state and returns the full structured output.
-   - **Antigravity hosts**: Antigravity enforces a 180s (3m0s) default per-call MCP timeout (configurable via `timeoutSeconds`). Set `CODEX_DEFAULT_WAIT_SECONDS=165` and `CODEX_DEFAULT_POLL_WAIT_SECONDS=165` in `mcp_config.json` to leave a margin (launch/steering overhead can add time, so for strict deadlines pass `wait_seconds: 0` first and poll with bounded `codex_wait`). Never pass `wait_seconds >= 180` unless `timeoutSeconds` was raised.
+   - Running summaries include minimal task metadata. Running and terminal summaries can also include `new_messages` with incremental unread conversational `agent_message` text. `codex_wait(task_id)` consumes the updates it returns. `codex_status` peeks at them without consuming them. Keep polling with `codex_wait` until the terminal summary arrives.
+   - **Antigravity hosts** have a default per-call MCP timeout of 180s (configurable via `timeoutSeconds`). Select the Antigravity setup preset or set `CODEX_DEFAULT_WAIT_SECONDS=165` and `CODEX_DEFAULT_POLL_WAIT_SECONDS=165` in `mcp_config.json` to leave a margin. For strict deadlines, pass `wait_seconds: 0` first and poll with bounded `codex_wait`. Never pass `wait_seconds >= 180` unless `timeoutSeconds` was raised.
    - When requirements change while a Codex task is running, call `codex_steer(task_id, prompt)` — it defaults to `mode: "interrupt"` (waits briefly for `session_id`, then cancels the obsolete run and resumes the same `session_id`). If `codex_steer` fails because `session_id` has not been emitted yet, wait briefly and retry or cancel explicitly with `codex_cancel`.
-   - Only pass `mode: "queue"` when queueing without interrupting is explicitly requested (note `queue` rejects per-call model/effort/sandbox overrides and passes the message via CLI args).
+   - Only pass `mode: "queue"` when queueing without interrupting is explicitly requested. It rejects per-call model, reasoning effort, sandbox, and foreground overrides and passes the message via CLI args.
    - If detailed diagnostics are needed beyond the terminal summary, inspect the returned `log_path`.
+6. **Viewer and runtime defaults**
+   - The live terminal viewer is enabled by default (`foreground: true`) when a desktop terminal is available. Pass `foreground: false` when background execution is explicitly desired for `codex_run`, `codex_review`, or interrupt `codex_steer`.
+   - Use `npm run setup` or `agent-codexcli setup` to customize viewer behavior and runtime defaults. Precedence is per-call arguments > environment variables > `config.json` > built-in defaults.
 
 ## Quota & Reset-Card Safeguard
 

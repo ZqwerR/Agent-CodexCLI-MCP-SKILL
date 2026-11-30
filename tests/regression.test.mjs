@@ -15,7 +15,10 @@ const project = path.resolve(
   process.env.AGENT_CODEXCLI_PROJECT ?? fileURLToPath(new URL("..", import.meta.url))
 );
 const fromDist = (file) => import(pathToFileURL(path.join(project, "dist", file)));
-const { findOnAbsolutePath, getPackageVersion, loadConfig, parseBooleanSetting, resolveCodexInvocation, resolveGitExecutable } = await fromDist("config.js");
+const {
+  findOnAbsolutePath, getPackageVersion, loadConfig, parseBooleanSetting, readUserConfigFile,
+  resolveCodexInvocation, resolveConfigPath, resolveGitExecutable, writeUserConfigFile,
+} = await fromDist("config.js");
 const { canLaunchForegroundTerminal, defaultForegroundLauncher, ForegroundSession } = await fromDist("foreground.js");
 const { detectRateLimit, validatePromptNoResetCard } = await fromDist("guards.js");
 const { CodexEventAccumulator } = await fromDist("jsonl.js");
@@ -159,6 +162,231 @@ test("configuration separates initial and poll defaults, inherits model settings
   assert.equal(overrides.maxLogFiles, 25);
   assert.equal(loadConfig({ CODEX_DEFAULT_SANDBOX: "invalid" }).defaultSandbox, "workspace-write");
   assert.equal(loadConfig({ CODEX_DISABLE_RESET_CARD_GUARD: "true" }).disableResetCardGuard, true);
+});
+
+test("user config supplies defaults for every setting and environment overrides take precedence", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "preferences", "config.json");
+  const saved = {
+    defaultForeground: false,
+    foregroundAutoClose: true,
+    foregroundAutoCloseDelaySeconds: 0,
+    foregroundCloseCancelsTask: false,
+    defaultSandbox: "read-only",
+    defaultModel: "saved-model",
+    defaultReasoningEffort: "high",
+    defaultWaitSeconds: 165,
+    defaultPollWaitSeconds: 0,
+    disableResetCardGuard: true,
+    maxTasks: 6,
+    maxConcurrentTasks: 1,
+    maxLogFiles: 0,
+    logDir: "saved-logs",
+    codexCliPath: "saved-codex",
+    extraRateLimitPatterns: ["saved pattern"],
+  };
+  writeUserConfigFile(configPath, saved);
+  const raw = fs.readFileSync(configPath, "utf8");
+  assert.equal(raw, `${JSON.stringify(JSON.parse(raw), null, 2)}\n`);
+  if (process.platform !== "win32") {
+    assert.equal(fs.statSync(path.dirname(configPath)).mode & 0o777, 0o700);
+    assert.equal(fs.statSync(configPath).mode & 0o777, 0o600);
+  }
+
+  const env = { CODEX_CONFIG_PATH: ` ${path.relative(process.cwd(), configPath)} ` };
+  assert.equal(resolveConfigPath(env), configPath);
+  assert.deepEqual(loadConfig(env), { ...saved, logDir: path.resolve(saved.logDir) });
+  assert.deepEqual(loadConfig({
+    ...env,
+    CODEX_FOREGROUND: "true",
+    CODEX_FOREGROUND_AUTO_CLOSE: "false",
+    CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "8",
+    CODEX_FOREGROUND_CLOSE_CANCELS_TASK: "1",
+    CODEX_DEFAULT_SANDBOX: "workspace-write",
+    CODEX_DEFAULT_MODEL: " env-model ",
+    CODEX_DEFAULT_REASONING_EFFORT: "  ",
+    CODEX_DEFAULT_WAIT_SECONDS: "0",
+    CODEX_DEFAULT_POLL_WAIT_SECONDS: "4",
+    CODEX_DISABLE_RESET_CARD_GUARD: "0",
+    CODEX_MAX_TASKS: "9",
+    CODEX_MAX_CONCURRENT_TASKS: "2",
+    CODEX_MAX_LOG_FILES: "7",
+    CODEX_LOG_DIR: " env-logs ",
+    CODEX_CLI_PATH: " env-codex ",
+    CODEX_EXTRA_RATE_LIMIT_PATTERNS: " env pattern ,, other ",
+  }), {
+    defaultForeground: true,
+    foregroundAutoClose: false,
+    foregroundAutoCloseDelaySeconds: 8,
+    foregroundCloseCancelsTask: true,
+    defaultSandbox: "workspace-write",
+    defaultModel: "env-model",
+    defaultReasoningEffort: undefined,
+    defaultWaitSeconds: 0,
+    defaultPollWaitSeconds: 4,
+    disableResetCardGuard: false,
+    maxTasks: 9,
+    maxConcurrentTasks: 2,
+    maxLogFiles: 7,
+    logDir: path.resolve("env-logs"),
+    codexCliPath: "env-codex",
+    extraRateLimitPatterns: ["env pattern", "other"],
+  });
+  assert.equal(loadConfig({ ...env, CODEX_DEFAULT_MODEL: "" }).defaultModel, undefined);
+  assert.deepEqual(loadConfig({ ...env, CODEX_EXTRA_RATE_LIMIT_PATTERNS: "" }).extraRateLimitPatterns, []);
+  assert.equal(loadConfig({ ...env, CODEX_FOREGROUND: "invalid" }).defaultForeground, false);
+  assert.equal(loadConfig({ ...env, CODEX_DEFAULT_SANDBOX: "invalid" }).defaultSandbox, "read-only");
+  assert.equal(loadConfig({ ...env, CODEX_DEFAULT_WAIT_SECONDS: "invalid" }).defaultWaitSeconds, 165);
+});
+
+test("config path follows platform conventions and a synthetic environment ignores the host config", (t) => {
+  const dir = scratch(t);
+  const configUnder = (base) => path.join(base, "agent-codexcli", "config.json");
+  const preferred = path.join(dir, "preferred");
+  const fallback = path.join(dir, "fallback");
+  if (process.platform === "win32") {
+    assert.equal(resolveConfigPath({ APPDATA: ` ${preferred} `, LOCALAPPDATA: fallback }), configUnder(preferred));
+    assert.equal(resolveConfigPath({ APPDATA: " ", LOCALAPPDATA: ` ${fallback} ` }), configUnder(fallback));
+  } else {
+    assert.equal(resolveConfigPath({ XDG_CONFIG_HOME: ` ${preferred} `, HOME: fallback }), configUnder(preferred));
+    assert.equal(resolveConfigPath({ XDG_CONFIG_HOME: " ", HOME: ` ${fallback} ` }), configUnder(path.join(fallback, ".config")));
+  }
+  const previousPath = process.env.CODEX_CONFIG_PATH;
+  const defaults = loadConfig({});
+  try {
+    const hostConfig = configUnder(dir);
+    writeUserConfigFile(hostConfig, { defaultModel: "host-config-model", defaultForeground: false });
+    process.env.CODEX_CONFIG_PATH = hostConfig;
+    assert.equal(resolveConfigPath(), hostConfig);
+    assert.equal(resolveConfigPath({}), undefined);
+    assert.deepEqual(loadConfig({}), defaults);
+  } finally {
+    if (previousPath === undefined) delete process.env.CODEX_CONFIG_PATH;
+    else process.env.CODEX_CONFIG_PATH = previousPath;
+  }
+});
+
+test("malformed files fall back and partially valid files retain only sanitized, bounded settings", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "config.json");
+  const defaults = loadConfig({});
+  const loadSaved = () => loadConfig({ CODEX_CONFIG_PATH: configPath });
+  assert.deepEqual(readUserConfigFile(undefined), {});
+  assert.deepEqual(readUserConfigFile(dir), {});
+  assert.deepEqual(loadSaved(), defaults);
+  for (const malformed of ['{"defaultForeground":', "null", "[]", '"text"', "42"]) {
+    fs.writeFileSync(configPath, malformed);
+    assert.deepEqual(readUserConfigFile(configPath), {});
+    assert.deepEqual(loadSaved(), defaults);
+  }
+  fs.writeFileSync(configPath, JSON.stringify({
+    defaultForeground: "false",
+    foregroundAutoClose: true,
+    foregroundAutoCloseDelaySeconds: 99,
+    foregroundCloseCancelsTask: 0,
+    defaultSandbox: "unrecognized",
+    defaultModel: "  saved-model  ",
+    defaultReasoningEffort: "  ",
+    defaultWaitSeconds: "25",
+    defaultPollWaitSeconds: -1,
+    disableResetCardGuard: {},
+    maxTasks: 5.5,
+    maxConcurrentTasks: 200,
+    maxLogFiles: -1,
+    logDir: "bad\0path",
+    codexCliPath: ["cmd"],
+    extraRateLimitPatterns: ["  quota  ", 15, " ", null, "limit, retry"],
+    unknown: "ignored",
+  }));
+  const sanitized = {
+    foregroundAutoClose: true,
+    foregroundAutoCloseDelaySeconds: 60,
+    defaultModel: "saved-model",
+    defaultPollWaitSeconds: 0,
+    maxConcurrentTasks: 50,
+    maxLogFiles: 0,
+    extraRateLimitPatterns: ["quota", "limit, retry"],
+  };
+  assert.deepEqual(readUserConfigFile(configPath), sanitized);
+  assert.deepEqual(loadSaved(), { ...defaults, ...sanitized });
+});
+
+test("standalone setup saves piped answers, keeps saved values on Enter, and prints a usable MCP snippet", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "setup config", "config.json");
+  writeUserConfigFile(configPath, { maxTasks: 21 });
+  const env = { ...process.env, CODEX_CONFIG_PATH: configPath, CODEX_FOREGROUND: "1" };
+  const setupPath = path.join(project, "dist", "setup.js");
+  const runSetup = (answers, ...args) => execFileSync(process.execPath, [setupPath, ...args], {
+    env, encoding: "utf8", windowsHide: true, timeout: 5000, input: `${answers.join("\r\n")}\r\n`,
+  });
+
+  const output = runSetup(["n", "y", "61", "12", "n", "2", "read-only", "saved-model", "high", "disabled"]);
+  assert.match(output, /Enter a whole number from 0 to 60/);
+  assert.ok(output.includes(`Saved configuration to ${configPath}`));
+  const snippet = JSON.parse(output.split("Paste this into mcp_config.json:\n")[1].split("\n\n")[0]);
+  assert.deepEqual(snippet.mcpServers["agent-codexcli"], {
+    command: "node", args: [path.join(project, "dist", "index.js")], env: { CODEX_CONFIG_PATH: configPath },
+  });
+  const saved = {
+    defaultForeground: false,
+    foregroundAutoClose: true,
+    foregroundAutoCloseDelaySeconds: 12,
+    foregroundCloseCancelsTask: false,
+    defaultWaitSeconds: 165,
+    defaultPollWaitSeconds: 165,
+    defaultSandbox: "read-only",
+    defaultModel: "saved-model",
+    defaultReasoningEffort: "high",
+    disableResetCardGuard: true,
+    maxTasks: 21,
+  };
+  const configEnv = { CODEX_CONFIG_PATH: configPath };
+  assert.deepEqual(readUserConfigFile(configPath), saved);
+  assert.deepEqual(loadConfig(configEnv), { ...loadConfig({}), ...saved });
+  runSetup(Array(9).fill(""));
+  assert.deepEqual(readUserConfigFile(configPath), saved);
+
+  runSetup(["", "n", "", "3", "0", "600", "", "inherit", "INHERIT", "enabled"]);
+  const custom = loadConfig(configEnv);
+  assert.equal(custom.defaultWaitSeconds, 0);
+  assert.equal(custom.defaultPollWaitSeconds, 600);
+  assert.equal(custom.foregroundAutoClose, false);
+  assert.equal(custom.foregroundAutoCloseDelaySeconds, 12);
+  assert.equal(custom.defaultModel, undefined);
+  assert.equal(custom.defaultReasoningEffort, undefined);
+  assert.equal(custom.disableResetCardGuard, false);
+
+  const genericPath = path.join(dir, "generic.json");
+  runSetup(Array(8).fill(""), `--config=${genericPath}`);
+  assert.equal(loadConfig({ CODEX_CONFIG_PATH: genericPath }).defaultWaitSeconds, 300);
+  assert.equal(loadConfig({ CODEX_CONFIG_PATH: genericPath }).defaultPollWaitSeconds, 180);
+  assert.equal(loadConfig({ CODEX_CONFIG_PATH: genericPath }).defaultForeground, true);
+});
+
+test("index setup --show and --reset exit successfully without speaking MCP stdio", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "saved config.json");
+  const otherPath = path.join(dir, "other.json");
+  writeUserConfigFile(configPath, { defaultModel: "saved-model", defaultPollWaitSeconds: 165 });
+  writeUserConfigFile(otherPath, { defaultModel: "other-model" });
+  const runSetup = (...args) => execFileSync(process.execPath, [path.join(project, "dist", "index.js"), "setup", ...args], {
+    env: { ...process.env, CODEX_CONFIG_PATH: otherPath, CODEX_DEFAULT_MODEL: "env-model" },
+    encoding: "utf8", windowsHide: true, timeout: 5000,
+    input: '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n',
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  const shown = runSetup("--show", "--config", configPath);
+  assert.ok(shown.includes(configPath));
+  assert.doesNotMatch(shown, /jsonrpc/);
+  const [savedText, effectiveText] = shown.split("Saved settings:\n")[1].split("Effective config:\n");
+  assert.deepEqual(JSON.parse(savedText), { defaultModel: "saved-model", defaultPollWaitSeconds: 165 });
+  assert.equal(JSON.parse(effectiveText).defaultModel, "env-model");
+  assert.ok(runSetup("--reset", `--config=${configPath}`).includes(`Reset saved configuration at ${configPath}`));
+  assert.equal(fs.existsSync(configPath), false);
+  assert.match(runSetup("--reset", "--config", configPath), /Reset saved configuration/);
+  assert.equal(fs.existsSync(otherPath), true);
+  assert.match(runSetup("-h"), /Usage: agent-codexcli setup/);
 });
 
 test("foreground viewer displays live events and exits immediately after completion when configured", { timeout: 20000 }, async (t) => {
@@ -903,12 +1131,13 @@ test("Git NUL records preserve non-ASCII rename names, normalize event paths, de
     assert.equal(worktree.git_diff_stat, undefined);
   });
 
-function connectMcp(t, dir) {
+function connectMcp(t, dir, envOverrides = {}) {
   const child = spawn(process.execPath, [path.join(project, "dist", "index.js")], {
     cwd: dir, windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env: {
       ...process.env, CODEX_CLI_PATH: fake, CODEX_LOG_DIR: path.join(dir, "mcp-logs"),
-      CODEX_FOREGROUND: "0",
+      CODEX_CONFIG_PATH: path.join(dir, "config.json"), CODEX_FOREGROUND: "0",
       CODEX_DEFAULT_WAIT_SECONDS: "300", CODEX_DEFAULT_POLL_WAIT_SECONDS: "180",
+      ...envOverrides,
     },
   });
   const messages = [];
@@ -957,6 +1186,35 @@ function connectMcp(t, dir) {
   return { init, call, output, response, request, messages, cancel: (requestId) =>
     send("notifications/cancelled", { requestId, reason: "regression" }) };
 }
+
+test("MCP tool arguments take precedence over environment and saved preferences", async (t) => {
+  const dir = scratch(t);
+  writeUserConfigFile(path.join(dir, "config.json"), {
+    defaultModel: "saved-model",
+    defaultReasoningEffort: "high",
+    defaultSandbox: "read-only",
+  });
+  const mcp = connectMcp(t, dir, {
+    CODEX_DEFAULT_MODEL: "env-model",
+    CODEX_DEFAULT_REASONING_EFFORT: undefined,
+    CODEX_DEFAULT_SANDBOX: undefined,
+  });
+  await mcp.init();
+  const options = { prompt: "FAST", cwd: dir, wait_seconds: 12 };
+  const inherited = await mcp.output(mcp.call("codex_run", options));
+  assert.equal(inherited.status, "completed");
+  assert.equal(inherited.model, "env-model");
+  assert.equal(inherited.reasoning_effort, "high");
+  assert.equal(inherited.sandbox, "read-only");
+
+  const overridden = await mcp.output(mcp.call("codex_run", {
+    ...options, model: "call-model", reasoning_effort: "low", sandbox: "workspace-write",
+  }));
+  assert.equal(overridden.status, "completed");
+  assert.equal(overridden.model, "call-model");
+  assert.equal(overridden.reasoning_effort, "low");
+  assert.equal(overridden.sandbox, "workspace-write");
+});
 
 test("MCP status peeks at conversational snapshots and wait consumes them through completion", { timeout: 45000 }, async (t) => {
   const dir = scratch(t);

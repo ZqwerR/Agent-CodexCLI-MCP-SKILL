@@ -5,6 +5,25 @@ import { fileURLToPath } from "node:url";
 
 export type SandboxMode = "danger-full-access" | "read-only" | "workspace-write";
 
+export interface UserConfigFile {
+  defaultForeground?: boolean;
+  foregroundAutoClose?: boolean;
+  foregroundAutoCloseDelaySeconds?: number;
+  foregroundCloseCancelsTask?: boolean;
+  defaultSandbox?: SandboxMode;
+  defaultModel?: string;
+  defaultReasoningEffort?: string;
+  defaultWaitSeconds?: number;
+  defaultPollWaitSeconds?: number;
+  disableResetCardGuard?: boolean;
+  maxTasks?: number;
+  maxConcurrentTasks?: number;
+  maxLogFiles?: number;
+  logDir?: string;
+  codexCliPath?: string;
+  extraRateLimitPatterns?: string[];
+}
+
 export interface ServerConfig {
   defaultModel?: string;
   defaultReasoningEffort?: string;
@@ -35,24 +54,30 @@ const VALID_SANDBOX_MODES = new Set<SandboxMode>([
   "read-only",
 ]);
 
-function parsePositiveInt(raw: string | undefined, fallback: number, min: number, max: number): number {
-  if (!raw) return fallback;
-  const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.min(max, Math.max(min, parsed));
+function readInteger(value: unknown, min: number, max: number): number | undefined {
+  if (typeof value !== "number" || !Number.isInteger(value)) return undefined;
+  return Math.min(max, Math.max(min, value));
 }
 
-function parseSandboxMode(raw: string | undefined, fallback: SandboxMode): SandboxMode {
-  const normalized = raw?.trim();
-  if (normalized && VALID_SANDBOX_MODES.has(normalized as SandboxMode)) {
-    return normalized as SandboxMode;
-  }
-  return fallback;
+function parseBoundedInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  return readInteger(Number.parseInt(raw ?? "", 10), min, max) ?? fallback;
 }
 
-function parseBooleanFlag(raw: string | undefined): boolean {
-  const normalized = raw?.trim().toLowerCase();
-  return normalized === "1" || normalized === "true";
+function readString(value: unknown): string | undefined {
+  return typeof value === "string" && !value.includes("\0") ? value.trim() || undefined : undefined;
+}
+
+function readSandboxMode(value: unknown): SandboxMode | undefined {
+  const mode = readString(value) as SandboxMode | undefined;
+  return mode && VALID_SANDBOX_MODES.has(mode) ? mode : undefined;
+}
+
+function readBoolean(value: unknown): boolean | undefined {
+  return typeof value === "boolean" ? value : undefined;
+}
+
+function readPatterns(values: unknown[]): string[] {
+  return values.map(readString).filter((value) => value !== undefined);
 }
 
 export function parseBooleanSetting(raw: string | undefined, fallback: boolean): boolean {
@@ -69,6 +94,75 @@ export function parseBooleanSetting(raw: string | undefined, fallback: boolean):
       return false;
     default:
       return fallback;
+  }
+}
+
+export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const explicit = env.CODEX_CONFIG_PATH?.trim();
+  if (explicit) return path.resolve(explicit);
+
+  let base: string | undefined;
+  if (process.platform === "win32") {
+    base = env.APPDATA?.trim() || env.LOCALAPPDATA?.trim();
+  } else {
+    const home = env.HOME?.trim();
+    base = env.XDG_CONFIG_HOME?.trim() || (home ? path.join(home, ".config") : undefined);
+    if (!base && env === process.env) {
+      try {
+        base = os.homedir();
+      } catch {
+        return undefined;
+      }
+    }
+  }
+  return base ? path.join(base, "agent-codexcli", "config.json") : undefined;
+}
+
+function sanitizeUserConfig(data: unknown): UserConfigFile {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return {};
+  const raw = data as Record<string, unknown>;
+  const config: UserConfigFile = {
+    defaultForeground: readBoolean(raw.defaultForeground),
+    foregroundAutoClose: readBoolean(raw.foregroundAutoClose),
+    foregroundAutoCloseDelaySeconds: readInteger(raw.foregroundAutoCloseDelaySeconds, 0, 60),
+    foregroundCloseCancelsTask: readBoolean(raw.foregroundCloseCancelsTask),
+    defaultSandbox: readSandboxMode(raw.defaultSandbox),
+    defaultModel: readString(raw.defaultModel),
+    defaultReasoningEffort: readString(raw.defaultReasoningEffort),
+    defaultWaitSeconds: readInteger(raw.defaultWaitSeconds, 0, 600),
+    defaultPollWaitSeconds: readInteger(raw.defaultPollWaitSeconds, 0, 600),
+    disableResetCardGuard: readBoolean(raw.disableResetCardGuard),
+    maxTasks: readInteger(raw.maxTasks, 5, 500),
+    maxConcurrentTasks: readInteger(raw.maxConcurrentTasks, 1, 50),
+    maxLogFiles: readInteger(raw.maxLogFiles, 0, 10000),
+    logDir: readString(raw.logDir),
+    codexCliPath: readString(raw.codexCliPath),
+    extraRateLimitPatterns: Array.isArray(raw.extraRateLimitPatterns)
+      ? readPatterns(raw.extraRateLimitPatterns)
+      : undefined,
+  };
+  return Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined));
+}
+
+export function readUserConfigFile(configPath: string | undefined): UserConfigFile {
+  if (!configPath) return {};
+  try {
+    return sanitizeUserConfig(JSON.parse(fs.readFileSync(configPath, "utf8")));
+  } catch {
+    return {};
+  }
+}
+
+export function writeUserConfigFile(configPath: string, data: UserConfigFile): void {
+  const directory = path.dirname(configPath);
+  fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const temporaryDir = fs.mkdtempSync(path.join(directory, ".config-"));
+  const temporaryFile = path.join(temporaryDir, "config.json");
+  try {
+    fs.writeFileSync(temporaryFile, `${JSON.stringify(sanitizeUserConfig(data), null, 2)}\n`, { mode: 0o600 });
+    fs.renameSync(temporaryFile, configPath);
+  } finally {
+    fs.rmSync(temporaryDir, { recursive: true, force: true });
   }
 }
 
@@ -90,41 +184,30 @@ function defaultLogDir(env: NodeJS.ProcessEnv): string {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const defaultModel = env.CODEX_DEFAULT_MODEL?.trim() || undefined;
-  const defaultReasoningEffort = env.CODEX_DEFAULT_REASONING_EFFORT?.trim() || undefined;
-  const defaultSandbox = parseSandboxMode(env.CODEX_DEFAULT_SANDBOX, "workspace-write");
-  const disableResetCardGuard = parseBooleanFlag(env.CODEX_DISABLE_RESET_CARD_GUARD);
-  const defaultWaitSeconds = parsePositiveInt(env.CODEX_DEFAULT_WAIT_SECONDS, 300, 0, 600);
-  const defaultPollWaitSeconds = parsePositiveInt(env.CODEX_DEFAULT_POLL_WAIT_SECONDS, 180, 0, 600);
-  const maxTasks = parsePositiveInt(env.CODEX_MAX_TASKS, 50, 5, 500);
-  const maxConcurrentTasks = parsePositiveInt(env.CODEX_MAX_CONCURRENT_TASKS, 8, 1, 50);
-  const maxLogFiles = parsePositiveInt(env.CODEX_MAX_LOG_FILES, 100, 0, 10000);
-  const logDir = env.CODEX_LOG_DIR?.trim()
-    ? path.resolve(env.CODEX_LOG_DIR.trim())
-    : defaultLogDir(env);
-  const codexCliPath = env.CODEX_CLI_PATH?.trim() || undefined;
-  const extraRateLimitPatterns = (env.CODEX_EXTRA_RATE_LIMIT_PATTERNS || "")
-    .split(",")
-    .map((item) => item.trim())
-    .filter((item) => item.length > 0);
+  const file = readUserConfigFile(resolveConfigPath(env));
+  const logDir = env.CODEX_LOG_DIR?.trim() ?? file.logDir;
 
   return {
-    defaultModel,
-    defaultReasoningEffort,
-    defaultSandbox,
-    disableResetCardGuard,
-    defaultWaitSeconds,
-    defaultPollWaitSeconds,
-    defaultForeground: parseBooleanSetting(env.CODEX_FOREGROUND, true),
-    foregroundAutoClose: parseBooleanSetting(env.CODEX_FOREGROUND_AUTO_CLOSE, false),
-    foregroundAutoCloseDelaySeconds: parsePositiveInt(env.CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS, 8, 0, 60),
-    foregroundCloseCancelsTask: parseBooleanSetting(env.CODEX_FOREGROUND_CLOSE_CANCELS_TASK, true),
-    maxTasks,
-    maxConcurrentTasks,
-    maxLogFiles,
-    logDir,
-    codexCliPath,
-    extraRateLimitPatterns,
+    defaultModel: env.CODEX_DEFAULT_MODEL === undefined ? file.defaultModel : readString(env.CODEX_DEFAULT_MODEL),
+    defaultReasoningEffort: env.CODEX_DEFAULT_REASONING_EFFORT === undefined
+      ? file.defaultReasoningEffort : readString(env.CODEX_DEFAULT_REASONING_EFFORT),
+    defaultSandbox: readSandboxMode(env.CODEX_DEFAULT_SANDBOX) ?? file.defaultSandbox ?? "workspace-write",
+    disableResetCardGuard: parseBooleanSetting(env.CODEX_DISABLE_RESET_CARD_GUARD, file.disableResetCardGuard ?? false),
+    defaultWaitSeconds: parseBoundedInt(env.CODEX_DEFAULT_WAIT_SECONDS, file.defaultWaitSeconds ?? 300, 0, 600),
+    defaultPollWaitSeconds: parseBoundedInt(env.CODEX_DEFAULT_POLL_WAIT_SECONDS, file.defaultPollWaitSeconds ?? 180, 0, 600),
+    defaultForeground: parseBooleanSetting(env.CODEX_FOREGROUND, file.defaultForeground ?? true),
+    foregroundAutoClose: parseBooleanSetting(env.CODEX_FOREGROUND_AUTO_CLOSE, file.foregroundAutoClose ?? false),
+    foregroundAutoCloseDelaySeconds: parseBoundedInt(
+      env.CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS, file.foregroundAutoCloseDelaySeconds ?? 8, 0, 60
+    ),
+    foregroundCloseCancelsTask: parseBooleanSetting(env.CODEX_FOREGROUND_CLOSE_CANCELS_TASK, file.foregroundCloseCancelsTask ?? true),
+    maxTasks: parseBoundedInt(env.CODEX_MAX_TASKS, file.maxTasks ?? 50, 5, 500),
+    maxConcurrentTasks: parseBoundedInt(env.CODEX_MAX_CONCURRENT_TASKS, file.maxConcurrentTasks ?? 8, 1, 50),
+    maxLogFiles: parseBoundedInt(env.CODEX_MAX_LOG_FILES, file.maxLogFiles ?? 100, 0, 10000),
+    logDir: logDir === undefined ? defaultLogDir(env) : path.resolve(logDir),
+    codexCliPath: env.CODEX_CLI_PATH === undefined ? file.codexCliPath : readString(env.CODEX_CLI_PATH),
+    extraRateLimitPatterns: env.CODEX_EXTRA_RATE_LIMIT_PATTERNS === undefined
+      ? file.extraRateLimitPatterns ?? [] : readPatterns(env.CODEX_EXTRA_RATE_LIMIT_PATTERNS.split(",")),
   };
 }
 
