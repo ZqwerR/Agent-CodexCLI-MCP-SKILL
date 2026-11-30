@@ -32,9 +32,19 @@ export function canLaunchForegroundTerminal(env = process.env, platform = proces
 function spawnTerminal(command: string, args: string[], env: NodeJS.ProcessEnv): Promise<boolean> {
   return new Promise((resolve) => {
     const child = spawn(command, args, { detached: true, windowsHide: false, stdio: "ignore", env });
-    child.once("spawn", () => resolve(true));
-    child.on("error", () => resolve(false));
-    child.unref();
+    let timer: NodeJS.Timeout | undefined;
+    const settle = (launched: boolean) => {
+      clearTimeout(timer);
+      child.off("exit", onExit);
+      child.unref();
+      resolve(launched);
+    };
+    const onExit = (code: number | null) => settle(code === 0);
+    child.once("exit", onExit);
+    child.once("error", () => settle(false));
+    child.once("spawn", () => {
+      timer = setTimeout(() => settle(true), 200).unref();
+    });
   });
 }
 
@@ -173,7 +183,7 @@ export class ForegroundSession {
   private completion?: Completion;
   private closing = false;
   private resolveClosed!: () => void;
-  private readonly closed = new Promise<void>((resolve) => { this.resolveClosed = resolve; });
+  readonly closed = new Promise<void>((resolve) => { this.resolveClosed = resolve; });
 
   private constructor(private readonly options: SessionOptions) {}
 

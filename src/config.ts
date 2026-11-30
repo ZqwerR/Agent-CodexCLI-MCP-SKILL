@@ -105,11 +105,16 @@ export function resolveConfigPath(env: NodeJS.ProcessEnv = process.env): string 
   if (process.platform === "win32") {
     base = env.APPDATA?.trim() || env.LOCALAPPDATA?.trim();
   } else {
+    const xdg = env.XDG_CONFIG_HOME?.trim();
     const home = env.HOME?.trim();
-    base = env.XDG_CONFIG_HOME?.trim() || (home ? path.join(home, ".config") : undefined);
-    if (!base && env === process.env) {
+    if (xdg && path.isAbsolute(xdg)) {
+      base = xdg;
+    } else if (home && path.isAbsolute(home)) {
+      base = path.join(home, ".config");
+    } else if (env === process.env) {
       try {
-        base = os.homedir();
+        const systemHome = os.homedir();
+        if (path.isAbsolute(systemHome)) base = path.join(systemHome, ".config");
       } catch {
         return undefined;
       }
@@ -144,23 +149,45 @@ function sanitizeUserConfig(data: unknown): UserConfigFile {
   return Object.fromEntries(Object.entries(config).filter(([, value]) => value !== undefined));
 }
 
+export function loadUserConfigFileStrict(configPath: string): { exists: boolean; config: UserConfigFile } {
+  try {
+    const raw = fs.readFileSync(configPath, "utf8");
+    const data: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("Expected a JSON object.");
+    return { exists: true, config: sanitizeUserConfig(data) };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && !fs.lstatSync(configPath, { throwIfNoEntry: false })) {
+      return { exists: false, config: {} };
+    }
+    throw new Error(`Cannot read config file "${configPath}": ${(error as Error).message}`, { cause: error });
+  }
+}
+
 export function readUserConfigFile(configPath: string | undefined): UserConfigFile {
   if (!configPath) return {};
   try {
-    return sanitizeUserConfig(JSON.parse(fs.readFileSync(configPath, "utf8")));
+    return loadUserConfigFileStrict(configPath).config;
   } catch {
     return {};
   }
 }
 
 export function writeUserConfigFile(configPath: string, data: UserConfigFile): void {
-  const directory = path.dirname(configPath);
+  let targetPath = configPath;
+  if (fs.lstatSync(configPath, { throwIfNoEntry: false })?.isSymbolicLink()) {
+    try {
+      targetPath = fs.realpathSync(configPath);
+    } catch (error) {
+      throw new Error(`Cannot resolve config symlink "${configPath}": ${(error as Error).message}`, { cause: error });
+    }
+  }
+  const directory = path.dirname(targetPath);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   const temporaryDir = fs.mkdtempSync(path.join(directory, ".config-"));
   const temporaryFile = path.join(temporaryDir, "config.json");
   try {
     fs.writeFileSync(temporaryFile, `${JSON.stringify(sanitizeUserConfig(data), null, 2)}\n`, { mode: 0o600 });
-    fs.renameSync(temporaryFile, configPath);
+    fs.renameSync(temporaryFile, targetPath);
   } finally {
     fs.rmSync(temporaryDir, { recursive: true, force: true });
   }
@@ -183,9 +210,11 @@ function defaultLogDir(env: NodeJS.ProcessEnv): string {
   return path.join(base || os.tmpdir(), "agent-codexcli", "logs");
 }
 
-export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
-  const file = readUserConfigFile(resolveConfigPath(env));
-  const logDir = env.CODEX_LOG_DIR?.trim() ?? file.logDir;
+export function loadConfig(
+  env: NodeJS.ProcessEnv = process.env,
+  file = readUserConfigFile(resolveConfigPath(env)),
+): ServerConfig {
+  const logDir = readString(env.CODEX_LOG_DIR) ?? file.logDir;
 
   return {
     defaultModel: env.CODEX_DEFAULT_MODEL === undefined ? file.defaultModel : readString(env.CODEX_DEFAULT_MODEL),

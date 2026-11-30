@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
-import { loadConfig, readUserConfigFile, resolveConfigPath, writeUserConfigFile, type UserConfigFile } from "./config.js";
+import { loadConfig, loadUserConfigFileStrict, resolveConfigPath, writeUserConfigFile, type UserConfigFile } from "./config.js";
 
 const usage = `Usage: agent-codexcli setup [--config <path>] [--show | --reset]
   --config <path>  Select the config file (also accepts --config=<path>).
@@ -16,8 +16,6 @@ async function promptForConfig(
   input: NodeJS.ReadableStream,
   output: NodeJS.WritableStream,
 ): Promise<UserConfigFile> {
-  const saved = readUserConfigFile(configPath);
-  const current = loadConfig({ CODEX_CONFIG_PATH: configPath });
   const readline = createInterface({ input, output, crlfDelay: Infinity });
   const lines = readline[Symbol.asyncIterator]();
 
@@ -57,6 +55,16 @@ async function promptForConfig(
 
   try {
     output.write(`Config file: ${configPath}\nPress Enter to keep the value shown in brackets.\n`);
+    let saved: UserConfigFile = {};
+    try {
+      saved = loadUserConfigFileStrict(configPath).config;
+    } catch (error) {
+      output.write(`Warning: ${error instanceof Error ? error.message : String(error)}\n`);
+      if (await askChoice("Overwrite unreadable config file? (y/n)", "n", ["y", "n"]) === "n") {
+        throw new Error("Setup cancelled. The config file was preserved.");
+      }
+    }
+    const current = loadConfig({}, saved);
     saved.defaultForeground = await askToggle("Open a live terminal viewer", current.defaultForeground);
     saved.foregroundAutoClose = await askToggle("Auto-close the viewer after completion", current.foregroundAutoClose);
     if (saved.foregroundAutoClose) {
@@ -125,8 +133,8 @@ export async function runSetupCli(
     if (!configPath) throw new Error("Could not locate the user config directory. Select a file with --config <path>.");
 
     if (show) {
-      const saved = readUserConfigFile(configPath);
-      const effective = loadConfig({ ...env, CODEX_CONFIG_PATH: configPath });
+      const saved = loadUserConfigFileStrict(configPath).config;
+      const effective = loadConfig(env, saved);
       output.write(`Config file: ${configPath}\nSaved settings:\n${JSON.stringify(saved, null, 2)}\n`);
       output.write(`Effective config:\n${JSON.stringify(effective, null, 2)}\n`);
       return 0;

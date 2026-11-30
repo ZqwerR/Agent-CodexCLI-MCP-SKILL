@@ -33,13 +33,14 @@ When operating with the `agent-codexcli` MCP server, the calling agent acts as t
    - Pass `worktree: true` only on new `codex_run` sessions when parallelizing independent coding tasks in the same Git repo (`resume` and `review` do not support `--worktree`).
 5. **Polling & mid-flight steering**:
    - Poll directly via `codex_wait(task_id)` rather than wrapping polls in extra watcher subagents.
-   - Running summaries include minimal task metadata. Running and terminal summaries can also include `new_messages` with incremental unread conversational `agent_message` text. `codex_wait(task_id)` consumes the updates it returns. `codex_status` peeks at them without consuming them. Keep polling with `codex_wait` until the terminal summary arrives.
+   - Running and terminal summaries can include `new_messages` with unread conversational `agent_message` text. Each poll includes up to 4,000 characters total, keeping the newest messages. `codex_wait(task_id)` marks omitted overflow as delivered too. `codex_status` peeks without consuming updates. Keep polling with `codex_wait` until the terminal summary arrives.
    - **Antigravity hosts** have a default per-call MCP timeout of 180s (configurable via `timeoutSeconds`). Select the Antigravity setup preset or set `CODEX_DEFAULT_WAIT_SECONDS=165` and `CODEX_DEFAULT_POLL_WAIT_SECONDS=165` in `mcp_config.json` to leave a margin. For strict deadlines, pass `wait_seconds: 0` first and poll with bounded `codex_wait`. Never pass `wait_seconds >= 180` unless `timeoutSeconds` was raised.
    - When requirements change while a Codex task is running, call `codex_steer(task_id, prompt)` — it defaults to `mode: "interrupt"` (waits briefly for `session_id`, then cancels the obsolete run and resumes the same `session_id`). If `codex_steer` fails because `session_id` has not been emitted yet, wait briefly and retry or cancel explicitly with `codex_cancel`.
    - Only pass `mode: "queue"` when queueing without interrupting is explicitly requested. It rejects per-call model, reasoning effort, sandbox, and foreground overrides and passes the message via CLI args.
-   - If detailed diagnostics are needed beyond the terminal summary, inspect the returned `log_path`.
+   - Inspect `log_path` for the full message history and diagnostics.
 6. **Viewer and runtime defaults**
    - The live terminal viewer is enabled by default (`foreground: true`) when a desktop terminal is available. Pass `foreground: false` when background execution is explicitly desired for `codex_run`, `codex_review`, or interrupt `codex_steer`.
+   - Once the viewer connects, manually closing it during a run cancels the task by default. On macOS, `foregroundAutoClose` exits the viewer and shell. Window closure follows the Terminal.app profile’s “When the shell exits” setting.
    - Use `npm run setup` or `agent-codexcli setup` to customize viewer behavior and runtime defaults. Precedence is per-call arguments > environment variables > `config.json` > built-in defaults.
 
 ## Quota & Reset-Card Safeguard

@@ -40,7 +40,7 @@ npm run build
 配置的优先级由高到低为 **单次调用参数 > 环境变量 > `config.json` > 内置默认值**。MCP 服务启动时读取文件，修改后需重启服务。
 
 - Windows 优先使用 `%APPDATA%/agent-codexcli/config.json`，其次使用 `%LOCALAPPDATA%/agent-codexcli/config.json`。
-- macOS 和 Linux 通常使用 `$XDG_CONFIG_HOME/agent-codexcli/config.json`。未设置 `XDG_CONFIG_HOME` 时使用 `~/.config/agent-codexcli/config.json`。
+- macOS 和 Linux 在 `XDG_CONFIG_HOME` 为绝对路径时使用 `$XDG_CONFIG_HOME/agent-codexcli/config.json`，否则使用 `~/.config/agent-codexcli/config.json`。
 - 可用 `CODEX_CONFIG_PATH` 指定其他配置文件，也可运行 `agent-codexcli setup --config <path>` 在向导中选择文件。
 - 运行 `agent-codexcli setup --show` 可查看已保存的配置和实际生效的服务配置。运行 `agent-codexcli setup --reset` 可删除已保存的文件。通过 npm 调用时，将参数放在 `--` 后，例如 `npm run setup -- --show`。
 
@@ -95,11 +95,11 @@ Antigravity 对单次 MCP 工具调用的默认超时上限为 **180 秒**，可
 
 `codex_run`、`codex_review` 和 `interrupt` 模式的 `codex_steer` 可以在独立终端窗口中显示实时任务输出。Windows 优先通过 `conhost.exe` 启动原生 PowerShell，无需安装 Windows Terminal。macOS 使用 Terminal，Linux 自动检测受支持的终端模拟器。在 CI、无桌面会话或终端启动失败时，任务会继续在后台运行。
 
-单次传入 `foreground: false` 可在后台运行，传入 `foreground: true` 可请求打开窗口。任务完成后，窗口默认保持打开。可在向导中或通过下方的环境变量启用自动关闭并设置延迟。运行中手动关闭窗口默认会取消任务。将 `CODEX_FOREGROUND_CLOSE_CANCELS_TASK` 设为 `0` 可让关闭窗口后的任务继续运行。
+单次传入 `foreground: false` 可在后台运行，传入 `foreground: true` 可请求打开窗口。任务完成后，窗口默认保持打开。可在向导中或通过下方的环境变量启用自动关闭并设置延迟。在 macOS 上，`foregroundAutoClose` 会退出查看器和 shell。窗口是否关闭取决于 Terminal.app 描述文件中的 “When the shell exits” 设置。前台查看器连接后，在任务运行期间手动关闭窗口默认会取消任务。将 `CODEX_FOREGROUND_CLOSE_CANCELS_TASK` 设为 `0` 可让关闭窗口后的任务继续运行。
 
 ## 增量未读对话输出
 
-如果有未读的对话类 `agent_message` 文本，运行中和终态的摘要均可包含 `new_messages`。`codex_run` 和 `codex_wait` 等返回任务进展的调用会将随响应返回的消息标记为已读。`codex_status` 可只读查看未读消息，适用于查询单个任务或列出全部任务。任务完成后的最终回复见 `final_message`。
+如果有未读的对话类 `agent_message` 文本，运行中和终态的摘要均可包含 `new_messages`。每次轮询最多返回 4,000 个字符，优先保留最新消息。`codex_run` 和 `codex_wait` 等会消耗未读更新的调用，也会将超出上限而省略的消息标记为已送达。完整记录请查看 `log_path`。`codex_status` 可只读查看未读消息，适用于查询单个任务或列出全部任务。任务完成后的最终回复见 `final_message`。
 
 ## 模型与推理强度继承策略
 

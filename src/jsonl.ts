@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { detectRateLimit, isBenignConfigWarning } from "./guards.js";
 
 export interface TokenUsage {
@@ -17,11 +18,14 @@ export interface ParsedLineOutcome {
 
 interface AgentMessage {
   id?: string;
-  text: string;
+  text?: string;
   completed: boolean;
-  deliveredText?: string;
-  deliveredCompleted?: boolean;
+  digest?: string;
+  deliveredDigest?: string;
 }
+
+const MAX_AGENT_ENTRIES = 128;
+const MAX_UNREAD_UNITS = 64 * 1024; // At most 128 KiB of UTF-16 text per task.
 
 export class CodexEventAccumulator {
   sessionId?: string;
@@ -37,6 +41,9 @@ export class CodexEventAccumulator {
 
   private readonly agentMessages: AgentMessage[] = [];
   private readonly agentMessagesById = new Map<string, AgentMessage>();
+  private readonly retiredAgentIds = new Set<string>();
+  private openAnonymousEntry?: AgentMessage;
+  private lastCompletedAgentEntry?: AgentMessage;
   private readonly extraRateLimitPatterns: string[];
 
   constructor(extraRateLimitPatterns: string[] = []) {
@@ -56,19 +63,26 @@ export class CodexEventAccumulator {
     excludeFinalMessage?: string;
     maxTotalChars?: number;
   } = {}): string[] {
-    const unread = this.agentMessages.filter((entry) => !entry.deliveredCompleted && entry.text !== entry.deliveredText);
+    const unread = this.agentMessages.filter((entry): entry is AgentMessage & { text: string } => entry.text !== undefined);
     const finalMessage = excludeFinalMessage?.trim();
-    let index = unread.length - 1;
-    if (finalMessage && unread[index]?.text === finalMessage) index -= 1;
+    let excluded: AgentMessage | undefined;
+    if (finalMessage) {
+      const digest = messageDigest(finalMessage);
+      excluded = unread.find((entry) => entry === this.lastCompletedAgentEntry && entry.digest === digest);
+      const lastUnread = unread.at(-1);
+      if (!excluded && lastUnread?.digest === digest) excluded = lastUnread;
+    }
 
     const messages: string[] = [];
     let remaining = Math.floor(maxTotalChars);
-    for (; index >= 0 && remaining > 0; index -= 1) {
-      const { text } = unread[index];
+    for (let index = unread.length - 1; index >= 0 && remaining > 0; index -= 1) {
+      const entry = unread[index];
+      if (entry === excluded) continue;
+      const { text } = entry;
       if (text.length > remaining) {
         if (messages.length > 0) break;
-        messages.push(`…${text.slice(text.length - remaining + 1)}`);
-        remaining = 0;
+        messages.push(sliceTailUnicodeSafe(text, remaining));
+        break;
       } else {
         messages.push(text);
         remaining -= text.length;
@@ -77,9 +91,17 @@ export class CodexEventAccumulator {
 
     if (consume) {
       // Advance past the full snapshot, including entries omitted from this response.
-      for (const entry of unread) {
-        entry.deliveredText = entry.text;
-        entry.deliveredCompleted = entry.completed;
+      for (let index = 0; index < this.agentMessages.length;) {
+        const entry = this.agentMessages[index];
+        if (entry.completed) {
+          this.discardAgentMessage(index);
+          continue;
+        }
+        if (entry.text !== undefined) {
+          entry.text = undefined;
+          entry.deliveredDigest = entry.digest;
+        }
+        index += 1;
       }
     }
     return messages.reverse();
@@ -166,13 +188,11 @@ export class CodexEventAccumulator {
         const text = extractMessageText(item);
         if (text) {
           this.lastAgentMessage = truncateOutput(text);
-          if (type === "item.completed") this.lastCompletedAgentMessage = text;
           this.lastActivity = "assistant response received";
         }
-        const trimmed = text.trim();
-        if (trimmed && (type === "item.updated" || type === "item.completed")) {
+        if (type === "item.updated" || type === "item.completed") {
           const id = typeof item.id === "string" && item.id ? item.id : undefined;
-          this.recordAgentMessage(trimmed, type === "item.completed", id);
+          this.recordAgentMessage(text.trim(), type === "item.completed", id);
         }
         return { rateLimited: false };
       }
@@ -219,16 +239,53 @@ export class CodexEventAccumulator {
   }
 
   private recordAgentMessage(text: string, completed: boolean, id?: string): void {
-    const last = this.agentMessages.at(-1);
-    const openAnonymousEntry = last && !last.id && !last.completed ? last : undefined;
-    const entry = id ? this.agentMessagesById.get(id) : openAnonymousEntry;
-    if (entry) {
-      entry.text = text;
-      entry.completed ||= completed;
-    } else {
-      const message = { id, text, completed };
-      this.agentMessages.push(message);
-      if (id) this.agentMessagesById.set(id, message);
+    if (id && this.retiredAgentIds.has(id)) return;
+    let entry = id ? this.agentMessagesById.get(id) : this.openAnonymousEntry;
+    if (!text) {
+      entry ??= this.openAnonymousEntry;
+      if (completed && entry) {
+        entry.completed = true;
+        if (entry === this.openAnonymousEntry) this.openAnonymousEntry = undefined;
+      }
+      return;
+    }
+
+    if (!entry) {
+      entry = { id, completed };
+      this.agentMessages.push(entry);
+      if (id) this.agentMessagesById.set(id, entry);
+      this.openAnonymousEntry = !id && !completed ? entry : undefined;
+    }
+    if (completed) {
+      entry.completed = true;
+      if (entry === this.openAnonymousEntry) this.openAnonymousEntry = undefined;
+      this.lastCompletedAgentMessage = text;
+      this.lastCompletedAgentEntry = entry;
+    }
+    entry.digest = messageDigest(text);
+    // Copy the retained text so a short slice cannot hold a large original string in memory.
+    entry.text = entry.digest === entry.deliveredDigest ? undefined
+      : Buffer.from(sliceTailUnicodeSafe(text, MAX_UNREAD_UNITS), "utf16le").toString("utf16le");
+
+    let retainedUnits = this.agentMessages.reduce((units, message) => units + (message.text?.length ?? 0), 0);
+    while (this.agentMessages.length > MAX_AGENT_ENTRIES || retainedUnits > MAX_UNREAD_UNITS) {
+      retainedUnits -= this.agentMessages[0].text?.length ?? 0;
+      this.discardAgentMessage(0);
+    }
+  }
+
+  private discardAgentMessage(index: number): void {
+    const [entry] = this.agentMessages.splice(index, 1);
+    if (entry === this.openAnonymousEntry) this.openAnonymousEntry = undefined;
+    if (entry === this.lastCompletedAgentEntry) this.lastCompletedAgentEntry = undefined;
+    if (entry.id) {
+      this.agentMessagesById.delete(entry.id);
+      if (entry.completed) {
+        this.retiredAgentIds.add(entry.id);
+        if (this.retiredAgentIds.size > MAX_AGENT_ENTRIES) {
+          this.retiredAgentIds.delete(this.retiredAgentIds.values().next().value!);
+        }
+      }
     }
   }
 
@@ -286,9 +343,23 @@ export function extractErrorDiagnostic(obj: Record<string, unknown>): string {
   return parts.join(" ");
 }
 
+function messageDigest(text: string): string {
+  return createHash("sha256").update(text, "utf16le").digest("hex");
+}
+
+function sliceTailUnicodeSafe(text: string, maxUnits: number): string {
+  if (text.length <= maxUnits) return text;
+  let start = text.length - (maxUnits - 1);
+  if (start > 0 && start < text.length) {
+    const code = text.charCodeAt(start);
+    if (code >= 0xDC00 && code <= 0xDFFF) start += 1;
+  }
+  return `…${text.slice(start)}`;
+}
+
 function truncateOutput(text: string): string {
-  const cleaned = text.trim();
-  return cleaned.length > 800 ? `…${cleaned.slice(-799)}` : cleaned;
+  const tail = sliceTailUnicodeSafe(text.trim(), 800);
+  return Buffer.from(tail, "utf16le").toString("utf16le");
 }
 
 export function extractMessageText(item: Record<string, unknown>): string {

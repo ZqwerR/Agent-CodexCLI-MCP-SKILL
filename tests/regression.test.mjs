@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { once } from "node:events";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -91,10 +91,10 @@ function assertTreeExited(output) {
   assertExited(Number(pids[2]));
 }
 
-function viewerLauncher(t) {
+function viewerLauncher(t, nodeArgs = []) {
   const viewers = [];
   const launch = ({ nodePath, viewerScriptPath, handshakePath }) => {
-    const child = spawn(nodePath, [viewerScriptPath, handshakePath], {
+    const child = spawn(nodePath, [...nodeArgs, viewerScriptPath, handshakePath], {
       windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
     });
     const viewer = { child, handshakePath, output: "", stderr: "", closed: false, close: once(child, "close") };
@@ -311,6 +311,111 @@ test("malformed files fall back and partially valid files retain only sanitized,
   assert.deepEqual(loadSaved(), { ...defaults, ...sanitized });
 });
 
+test("blank log directory overrides use the saved directory or platform default", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "config.json");
+  const savedLogDir = path.join(dir, "saved-logs");
+  const env = { CODEX_CONFIG_PATH: configPath, LOCALAPPDATA: dir, XDG_STATE_HOME: dir };
+  const defaultLogDir = path.join(dir, "agent-codexcli", "logs");
+  for (const override of ["", " \t "]) {
+    assert.equal(loadConfig({ ...env, CODEX_LOG_DIR: override }).logDir, defaultLogDir);
+  }
+  writeUserConfigFile(configPath, { logDir: savedLogDir });
+  for (const override of ["", " \t "]) {
+    assert.equal(loadConfig({ ...env, CODEX_LOG_DIR: override }).logDir, savedLogDir);
+  }
+});
+
+test("POSIX config discovery ignores relative XDG and HOME paths and uses the system home as a fallback", {
+  skip: process.platform === "win32",
+}, (t) => {
+  const dir = scratch(t);
+  const tail = path.join(".config", "agent-codexcli", "config.json");
+  assert.equal(resolveConfigPath({ XDG_CONFIG_HOME: " relative-dir ", HOME: ` ${dir} ` }), path.join(dir, tail));
+  assert.equal(resolveConfigPath({ XDG_CONFIG_HOME: "config", HOME: "relative-home" }), undefined);
+  assert.equal(resolveConfigPath({ CODEX_CONFIG_PATH: " ./config.json " }), path.resolve("config.json"));
+
+  const configUrl = pathToFileURL(path.join(project, "dist", "config.js")).href;
+  const env = { ...process.env, XDG_CONFIG_HOME: "relative-dir" };
+  delete env.HOME;
+  delete env.CODEX_CONFIG_PATH;
+  const script = `import os from 'node:os';
+    import { resolveConfigPath } from ${JSON.stringify(configUrl)};
+    console.log(JSON.stringify([os.homedir(), resolveConfigPath()]));`;
+  const [systemHome, resolved] = JSON.parse(execFileSync(process.execPath, ["--input-type=module", "-e", script], {
+    env, encoding: "utf8", timeout: 5000,
+  }));
+  assert.equal(resolved, path.join(systemHome, tail));
+});
+
+test("runtime and setup accept a config file with a UTF-8 BOM", (t) => {
+  const configPath = path.join(scratch(t), "config.json");
+  fs.writeFileSync(configPath, '\ufeff{"defaultModel":"bom-model"}');
+  assert.equal(loadConfig({ CODEX_CONFIG_PATH: configPath }).defaultModel, "bom-model");
+  const shown = execFileSync(process.execPath, [path.join(project, "dist", "setup.js"), "--show", "--config", configPath], {
+    encoding: "utf8", windowsHide: true, timeout: 5000,
+  });
+  assert.match(shown, /Saved settings:\s*{\s*"defaultModel": "bom-model"/);
+});
+
+test("writing config updates the target of a symlink and preserves dangling symlinks", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "config.json");
+  const targetPath = path.join(dir, "target", "saved.json");
+  writeUserConfigFile(targetPath, { defaultModel: "before" });
+  try {
+    fs.symlinkSync(targetPath, configPath, "file");
+  } catch (error) {
+    if (!["EPERM", "EACCES", "ENOSYS", "ENOTSUP"].includes(error.code)) throw error;
+    return t.skip(`File symlink creation unavailable (${error.code})`);
+  }
+  writeUserConfigFile(configPath, { defaultModel: "after" });
+  assert.ok(fs.lstatSync(configPath).isSymbolicLink());
+  assert.deepEqual(readUserConfigFile(targetPath), { defaultModel: "after" });
+  fs.unlinkSync(targetPath);
+  assert.throws(() => writeUserConfigFile(configPath, {}), /config symlink/i);
+  assert.ok(fs.lstatSync(configPath).isSymbolicLink());
+  assert.equal(fs.existsSync(targetPath), false);
+});
+
+test("setup reports unreadable config and requires explicit consent before replacing it", (t) => {
+  const dir = scratch(t);
+  const configPath = path.join(dir, "config.json");
+  const setup = (input, ...args) => {
+    const result = spawnSync(process.execPath, [path.join(project, "dist", "setup.js"), "--config", configPath, ...args], {
+      input, encoding: "utf8", windowsHide: true, timeout: 5000,
+    });
+    assert.ifError(result.error);
+    return result;
+  };
+  fs.mkdirSync(configPath);
+  const directoryShown = setup("", "--show");
+  assert.equal(directoryShown.status, 1);
+  assert.match(directoryShown.stdout, /Cannot read config file/i);
+  const directoryDeclined = setup("n\n");
+  assert.equal(directoryDeclined.status, 1);
+  assert.match(directoryDeclined.stdout, /Overwrite unreadable config file\? \(y\/n\) \[n\]/);
+  assert.ok(fs.statSync(configPath).isDirectory());
+  fs.rmdirSync(configPath);
+
+  for (const corrupt of ['{"incomplete":', '[]']) {
+    fs.writeFileSync(configPath, corrupt);
+    const shown = setup("", "--show");
+    assert.equal(shown.status, 1);
+    assert.match(shown.stdout, /Cannot read config file/i);
+    for (const answer of ["n", ""]) {
+      const declined = setup(`${answer}\n`);
+      assert.equal(declined.status, 1);
+      assert.match(declined.stdout, /Overwrite unreadable config file\? \(y\/n\) \[n\]/);
+      assert.equal(fs.readFileSync(configPath, "utf8"), corrupt);
+    }
+  }
+  const confirmed = setup(`y\n${"\n".repeat(8)}`);
+  assert.equal(confirmed.status, 0, confirmed.stdout);
+  assert.match(confirmed.stdout, /Cannot read config file/i);
+  assert.equal(readUserConfigFile(configPath).defaultWaitSeconds, 300);
+});
+
 test("standalone setup saves piped answers, keeps saved values on Enter, and prints a usable MCP snippet", (t) => {
   const dir = scratch(t);
   const configPath = path.join(dir, "setup config", "config.json");
@@ -484,10 +589,54 @@ test("the viewer auto-closes after its countdown with stdin already at EOF", { t
   assert.equal((await result).status, "running");
   const viewer = viewers[0];
   viewer.child.stdin.end();
-  await until(() => viewer.output.includes("Auto-closing in 1s..."));
-  assert.equal(viewer.closed, false);
   assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+  assert.match(viewer.output, /Auto-closing in 1s\.\.\./);
   assertExited(viewer.child.pid);
+});
+
+test("the viewer waits for stdout drain before writing more frames and exits cleanly on EPIPE", { timeout: 15000 }, async (t) => {
+  const dir = scratch(t);
+  const preload = path.join(dir, "stdout.cjs");
+  fs.writeFileSync(preload, `
+    const stdout = process.stdout;
+    const write = stdout.write.bind(stdout);
+    let waiting = false;
+    stdout.write = (text) => {
+      if (waiting) throw new Error('Wrote before stdout drained');
+      const result = write(text);
+      if (text.includes('Task:')) {
+        waiting = true;
+        setImmediate(() => {
+          waiting = false;
+          if (text.includes('broken-pipe')) {
+            stdout.emit('error', Object.assign(new Error('Broken pipe'), { code: 'EPIPE' }));
+          } else {
+            stdout.emit('drain');
+          }
+        });
+        return false;
+      }
+      return result;
+    };
+  `);
+  const { launch, viewers } = viewerLauncher(t, ["--require", preload]);
+  for (const id of ["slow-stdout", "broken-pipe"]) {
+    const handshakePath = path.join(dir, `${id}.json`);
+    const session = await ForegroundSession.start({
+      handshakePath, title: "Regression", autoClose: true, autoCloseDelaySeconds: 0, onEarlyClose() {},
+    });
+    cleanup(t, () => session.close());
+    session.writeHeader({ id, cwd: dir, mode: "exec" });
+    if (id === "slow-stdout") {
+      session.handleJsonlEvent({ event: { type: "thread.started" }, sessionId: "viewer-test", rateLimited: false });
+      void session.finish({ status: "completed", elapsed_ms: 100, log_path: "viewer.log" });
+    }
+    await launch({ handshakePath, nodePath: process.execPath, viewerScriptPath: path.join(project, "dist", "viewer.js") });
+    const viewer = viewers.at(-1);
+    assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+    assert.match(viewer.output, new RegExp(`Task: ${id}`));
+    if (id === "slow-stdout") assert.match(viewer.output, /\[Session\] viewer-test[\s\S]*Status: completed/);
+  }
 });
 
 test("CI, Linux headless sessions, and launcher failures fall back to background", async (t) => {
@@ -512,7 +661,7 @@ test("CI, Linux headless sessions, and launcher failures fall back to background
     const completed = await run("FAST");
     assert.equal(completed.status, "completed", completed.error);
     assert.ok(handshakePath);
-    assert.equal(fs.existsSync(handshakePath), false);
+    await until(() => !fs.existsSync(handshakePath));
   }
 });
 
@@ -563,6 +712,54 @@ test("shutdown cleans up foreground IPC when the launched viewer never connects"
   await tasks.shutdownAll();
   assert.equal(tasks.getStatus(started.task_id).status, "cancelled");
   assert.equal(fs.existsSync(handshakePath), false);
+});
+
+test("fast tasks publish completion before viewer connection and shutdown closes even evicted sessions", {
+  timeout: 15000,
+}, async (t) => {
+  const launches = [];
+  const { run, tasks } = manager(t, {
+    CODEX_FOREGROUND: "1", CODEX_MAX_TASKS: "5",
+    CODEX_FOREGROUND_AUTO_CLOSE: "1", CODEX_FOREGROUND_AUTO_CLOSE_DELAY_SECONDS: "0",
+  }, (spec) => {
+    launches.push(spec);
+    return true;
+  });
+  const first = await run("FAST", { waitSeconds: 5 });
+  assert.equal(first.status, "completed", first.error);
+  assert.equal(tasks.getStatus(first.task_id).status, "completed");
+  const handshakePath = launches[0].handshakePath;
+  const { port } = JSON.parse(fs.readFileSync(handshakePath, "utf8"));
+  for (let i = 0; i < 5; i++) {
+    assert.equal((await run("FAST", { waitSeconds: 5 })).status, "completed");
+  }
+  assert.throws(() => tasks.getStatus(first.task_id), /Unknown task_id/);
+
+  const { launch, viewers } = viewerLauncher(t);
+  await launch(launches.at(-1));
+  assert.deepEqual(await viewers[0].close, [0, null], viewers[0].stderr);
+  assert.match(viewers[0].output, /Status: completed[\s\S]*Authoritative final output/);
+
+  await tasks.shutdownAll();
+  assert.ok(launches.every(({ handshakePath }) => !fs.existsSync(handshakePath)));
+  const probe = net.createConnection({ host: "127.0.0.1", port });
+  cleanup(t, () => probe.destroy());
+  const [error] = await once(probe, "error");
+  assert.equal(error.code, "ECONNREFUSED");
+});
+
+test("Linux terminal launch retries after immediate failure and accepts a launcher that exits cleanly", {
+  skip: process.platform !== "linux",
+}, async (t) => {
+  const dir = scratch(t);
+  const trace = path.join(dir, "trace");
+  for (const [name, code] of [["x-terminal-emulator", 1], ["kitty", 0], ["xterm", 0]]) {
+    fs.writeFileSync(path.join(dir, name), `#!/bin/sh\necho ${name} >> "$TRACE"\nexit ${code}\n`, { mode: 0o700 });
+  }
+  assert.equal(await defaultForegroundLauncher({
+    nodePath: process.execPath, viewerScriptPath: "viewer.js", handshakePath: "viewer.json", title: "Regression",
+  }, { WAYLAND_DISPLAY: "wayland-0", PATH: dir, TRACE: trace }), true);
+  assert.equal(fs.readFileSync(trace, "utf8"), "x-terminal-emulator\nkitty\n");
 });
 
 test("launch and poll use their distinct configured budgets when wait_seconds is omitted", async (t) => {
@@ -755,6 +952,62 @@ test("agent message cap keeps the newest messages in order and truncates an over
   feedAgentMessage(accumulator, "Omitted by the zero cap");
   assert.deepEqual(accumulator.drainUnreadAgentMessages({ maxTotalChars: 0 }), []);
   assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+});
+
+test("final message exclusion uses the latest completion's identity when keyed items finish out of order", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "Draft", "item.updated", "a");
+  feedAgentMessage(accumulator, "Intermediate", "item.completed", "b");
+  feedAgentMessage(accumulator, "Final reply", "item.completed", "a");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false, excludeFinalMessage: "Final reply" }), ["Intermediate"]);
+  feedAgentMessage(accumulator, "Final reply", "item.updated", "c");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ excludeFinalMessage: " Final reply " }),
+    ["Intermediate", "Final reply"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+  feedAgentMessage(accumulator, "Output-file reply", "item.updated", "d");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ excludeFinalMessage: "Output-file reply" }), []);
+});
+
+test("an empty completion closes the keyed or trailing anonymous message and preserves its draft", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "Keyed draft", "item.updated", "keyed");
+  feedAgentMessage(accumulator, "Anonymous draft", "item.updated");
+  feedAgentMessage(accumulator, " ", "item.completed", "keyed");
+  feedAgentMessage(accumulator, "Revised anonymous draft", "item.updated");
+  feedAgentMessage(accumulator, "", "item.completed");
+  feedAgentMessage(accumulator, "New anonymous message");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), ["Keyed draft", "Revised anonymous draft", "New anonymous message"]);
+  feedAgentMessage(accumulator, "Late keyed update", "item.updated", "keyed");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+});
+
+test("agent message tail truncation leaves Unicode surrogate pairs intact", () => {
+  const accumulator = new CodexEventAccumulator();
+  feedAgentMessage(accumulator, "prefix \u{1F600}end");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ consume: false, maxTotalChars: 5 }), ["…end"]);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ maxTotalChars: 6 }), ["…\u{1F600}end"]);
+});
+
+test("the accumulator bounds unread text, releases consumed text, and deduplicates retained snapshots", () => {
+  const accumulator = new CodexEventAccumulator();
+  const large = "x".repeat(48 * 1024);
+  feedAgentMessage(accumulator, `0${large}`, "item.completed", "first");
+  feedAgentMessage(accumulator, `1${large}`, "item.completed", "second");
+  const unread = accumulator.drainUnreadAgentMessages({ consume: false, maxTotalChars: 128 * 1024 });
+  assert.equal(unread.length, 1);
+  assert.equal(unread[0], `1${large}`);
+  feedAgentMessage(accumulator, "Final reply", "item.completed", "final");
+  feedAgentMessage(accumulator, "Draft", "item.updated", "open");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), ["Final reply", "Draft"]);
+  assert.ok(accumulator.agentMessages.every((entry) => !entry.text));
+  assert.ok([...accumulator.agentMessagesById.values()].every((entry) => !entry.text));
+  feedAgentMessage(accumulator, "Final reply", "item.completed", "final");
+  feedAgentMessage(accumulator, "Draft", "item.completed", "open");
+  assert.deepEqual(accumulator.drainUnreadAgentMessages(), []);
+
+  for (let i = 0; i < 200; i++) feedAgentMessage(accumulator, `Message ${i}`, "item.completed", `item-${i}`);
+  assert.deepEqual(accumulator.drainUnreadAgentMessages({ maxTotalChars: 10000 }),
+    Array.from({ length: 128 }, (_, i) => `Message ${i + 72}`));
 });
 
 test("reset-card filter recognizes Traditional Chinese and permits explicit negation", () => {

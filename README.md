@@ -40,7 +40,7 @@ Run `npm run setup` from the source checkout, or `agent-codexcli setup` if the C
 The precedence is **per-call arguments > environment variables > `config.json` > built-in defaults**. The server reads the file at startup. Restart your MCP server after changing saved settings.
 
 - Windows uses `%APPDATA%/agent-codexcli/config.json` and falls back to `%LOCALAPPDATA%/agent-codexcli/config.json`.
-- On macOS and Linux the usual path is `$XDG_CONFIG_HOME/agent-codexcli/config.json` or `~/.config/agent-codexcli/config.json` when `XDG_CONFIG_HOME` is unset.
+- On macOS and Linux, an absolute `XDG_CONFIG_HOME` selects `$XDG_CONFIG_HOME/agent-codexcli/config.json`. Otherwise the path is `~/.config/agent-codexcli/config.json`.
 - `CODEX_CONFIG_PATH` selects a different file. Use `agent-codexcli setup --config <path>` to select one from the wizard.
 - Use `agent-codexcli setup --show` to see the saved and effective server settings, or `agent-codexcli setup --reset` to delete the saved file. With npm, pass flags after `--`, as in `npm run setup -- --show`.
 
@@ -95,11 +95,11 @@ Antigravity uses a **180-second (3m0s)** default per-call MCP timeout and expose
 
 `codex_run`, `codex_review`, and interrupt-mode `codex_steer` can open a separate terminal with live task output. On Windows the launcher prioritizes native PowerShell via `conhost.exe` and does not require Windows Terminal. macOS uses Terminal, and Linux auto-detects a supported terminal emulator. In CI, headless sessions, or when launch fails, the task continues in the background.
 
-Pass `foreground: false` for a background run or `foreground: true` to request the viewer for a single call. The viewer stays open after completion by default. Enable auto-close and set its delay in the wizard or with the environment variables below. Manually closing the viewer while the task is running cancels the task by default. Set `CODEX_FOREGROUND_CLOSE_CANCELS_TASK=0` to let the task continue when the viewer closes.
+Pass `foreground: false` for a background run or `foreground: true` to request the viewer for a single call. The viewer stays open after completion by default. Enable auto-close and set its delay in the wizard or with the environment variables below. On macOS, `foregroundAutoClose` exits the viewer and shell. Terminal.app closes the window according to the profile’s “When the shell exits” setting. Once the viewer connects, manually closing it during a run cancels the task by default. Set `CODEX_FOREGROUND_CLOSE_CANCELS_TASK=0` to let the task continue when the viewer closes.
 
 ## Incremental Unread Conversational Output
 
-Running and terminal summaries include `new_messages` when unread conversational `agent_message` text is available. Calls that return task updates, such as `codex_run` and `codex_wait`, consume the messages they return. `codex_status`, with or without a `task_id`, peeks at the same updates without consuming them. Use `final_message` for the completed task’s final reply.
+Running and terminal summaries include `new_messages` when unread conversational `agent_message` text is available. Each poll includes up to 4,000 characters total, keeping the newest messages. Consuming calls such as `codex_run` and `codex_wait` mark omitted overflow as delivered too. Inspect `log_path` for the full history. `codex_status`, with or without a `task_id`, peeks at the same updates without consuming them. Use `final_message` for the completed task’s final reply.
 
 ## Model & Reasoning Effort Inheritance
 

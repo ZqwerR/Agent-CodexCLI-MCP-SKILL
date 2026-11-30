@@ -330,6 +330,7 @@ export class CodexTaskManager {
   private readonly tasks = new Map<string, InternalTask>();
   private readonly queues = new Set<CodexChild>();
   private readonly foregroundStarts = new Set<Promise<ForegroundSession | undefined>>();
+  private readonly foregroundSessions = new Set<ForegroundSession>();
   private readonly steerLocks = new Map<string, Promise<void>>();
   private readonly gitLeases = new Set<GitLease>();
   private shuttingDown = false;
@@ -664,13 +665,17 @@ export class CodexTaskManager {
   async shutdownAll(): Promise<void> {
     this.shuttingDown = true;
     const tasks = [...this.tasks.values()];
-    for (const task of tasks) task.foreground?.closeIfUnconnected();
+    for (const session of this.foregroundSessions) session.closeIfUnconnected();
     const results = await Promise.allSettled([
       ...tasks.map((task) => this.stopTask(task, "cancelled", "MCP server shut down.")),
       ...[...this.queues].map((child) => child.stop()),
-      ...[...this.foregroundStarts].map(async (start) => (await start)?.close()),
+      ...[...this.foregroundStarts].map(async (start) => {
+        const session = await start;
+        session?.closeIfUnconnected();
+        await session?.close();
+      }),
     ]);
-    await Promise.all(tasks.map((task) => task.foreground?.close()));
+    await Promise.all([...this.foregroundSessions].map((session) => session.close()));
     const errors = results.flatMap((result) => result.status === "rejected" ? [result.reason] : []);
     if (errors.length) throw new AggregateError(errors, "Some Codex processes could not be stopped.");
   }
@@ -742,7 +747,11 @@ export class CodexTaskManager {
               void this.stopTask(task, "cancelled", "Cancelled because the foreground viewer window was closed.").catch(() => {});
             }
           },
-        }).catch(() => undefined);
+        }).then((session) => {
+          this.foregroundSessions.add(session);
+          void session.closed.then(() => { this.foregroundSessions.delete(session); });
+          return session;
+        }, () => undefined);
         this.foregroundStarts.add(start);
         task.foreground = await start.finally(() => this.foregroundStarts.delete(start));
         this.ensureCanLaunch(signal);
@@ -894,10 +903,15 @@ export class CodexTaskManager {
       task.error = `Could not finalize Codex task: ${errorText(error)}`;
     } finally {
       if (task.git) this.gitLeases.delete(task.git);
+      task.accumulator.lastCompletedAgentMessage = "";
       await fs.promises.unlink(task.lastMessagePath).catch(() => {});
       const finishedAt = Date.now();
-      if (task.foreground) {
-        await task.foreground.finish({
+      task.finishedAt = finishedAt;
+      task.resolveDone();
+      const foreground = task.foreground;
+      task.foreground = undefined;
+      if (foreground) {
+        void foreground.finish({
           status: task.status as CompletedTaskSummary["status"],
           elapsed_ms: finishedAt - task.startedAt,
           token_usage: task.accumulator.tokenUsage,
@@ -906,10 +920,7 @@ export class CodexTaskManager {
           log_path: task.logPath,
           error: task.error,
         });
-        task.foreground = undefined;
       }
-      task.finishedAt = finishedAt;
-      task.resolveDone();
       this.evictOldTasks();
       void this.pruneOldLogs().catch(() => {});
     }
