@@ -93,7 +93,7 @@ Antigravity 对单次 MCP 工具调用的默认超时上限为 **180 秒**，可
 
 ## 前台实时终端窗口与开关
 
-`codex_run`、`codex_review` 和 `interrupt` 模式的 `codex_steer` 可以在独立终端窗口中显示实时任务输出。Windows 优先通过 `conhost.exe` 启动原生 PowerShell，无需安装 Windows Terminal。macOS 使用 Terminal，Linux 自动检测受支持的终端模拟器。在 CI、无桌面会话或终端启动失败时，任务会继续在后台运行。
+`codex_run`、`codex_review` 和 `interrupt` 模式的 `codex_steer` 可以在独立终端窗口中显示实时任务输出。在 Windows 上，启动器优先使用 Windows Terminal（`wt.exe`）打开新窗口来运行 PowerShell，优先选用 `pwsh.exe`，其次是 `powershell.exe`。如果 Windows Terminal 不可用或启动失败，则直接启动 PowerShell，由系统默认终端承载。macOS 使用 Terminal，Linux 自动检测受支持的终端模拟器。在 CI、无桌面会话或终端启动失败时，任务会继续在后台运行。
 
 单次传入 `foreground: false` 可在后台运行，传入 `foreground: true` 可请求打开窗口。任务完成后，窗口默认保持打开。可在向导中或通过下方的环境变量启用自动关闭并设置延迟。在 macOS 上，`foregroundAutoClose` 会退出查看器和 shell。窗口是否关闭取决于 Terminal.app 描述文件中的 “When the shell exits” 设置。前台查看器连接后，在任务运行期间手动关闭窗口默认会取消任务。将 `CODEX_FOREGROUND_CLOSE_CANCELS_TASK` 设为 `0` 可让关闭窗口后的任务继续运行。
 

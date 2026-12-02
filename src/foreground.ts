@@ -59,42 +59,125 @@ function powerShellArgs(script: string): string[] {
   ];
 }
 
+export function quoteWindowsArg(arg: string): string {
+  if (arg && !/[\s"]/.test(arg)) return arg;
+  // Escape literal quotes and double backslashes that precede a closing quote.
+  const escaped = arg.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, "$&$&");
+  return `"${escaped}"`;
+}
+
+export function formatWindowsArguments(args: readonly string[]): string {
+  return args.map(quoteWindowsArg).join(" ");
+}
+
+function isAbsoluteWindowsPath(dir: string): boolean {
+  // A single leading slash is relative to the current drive.
+  return path.win32.isAbsolute(dir) && path.win32.parse(dir).root.length > 1;
+}
+
+function windowsExecutableExists(candidate: string): boolean {
+  // lstat inspects WindowsApps aliases without following their protected targets.
+  try {
+    if (fs.lstatSync(candidate).isDirectory()) return false;
+    fs.accessSync(candidate);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface WindowsForegroundLaunch {
+  launcherPowerShell: string;
+  command: string;
+  args: string[];
+}
+
+export function planWindowsForegroundLaunches(
+  spec: ForegroundLaunchSpec,
+  env: NodeJS.ProcessEnv = process.env,
+  existsSync: (candidate: string) => boolean = windowsExecutableExists,
+): WindowsForegroundLaunch[] {
+  const pathDirs = (env.PATH ?? env.Path ?? "").split(";")
+    .map((entry) => entry.trim().replace(/^"+|"+$/g, ""))
+    .filter(isAbsoluteWindowsPath);
+  const findOnPath = (name: string) => pathDirs.map((dir) => path.win32.join(dir, name)).find(existsSync);
+  const systemPowerShell = path.win32.join(
+    env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
+  );
+  const shells = [
+    findOnPath("pwsh.exe"),
+    findOnPath("powershell.exe"),
+    existsSync(systemPowerShell) ? systemPowerShell : undefined,
+  ];
+
+  let terminal = findOnPath("wt.exe");
+  if (!terminal && env.LOCALAPPDATA && isAbsoluteWindowsPath(env.LOCALAPPDATA)) {
+    const alias = path.win32.join(env.LOCALAPPDATA, "Microsoft", "WindowsApps", "wt.exe");
+    if (existsSync(alias)) terminal = alias;
+  }
+
+  const title = spec.title.replace(/[;\p{Cc}]+/gu, " ").trim() || "Codex";
+  const viewerArgs = [spec.nodePath, spec.viewerScriptPath, spec.handshakePath];
+  const args = powerShellArgs([
+    "try { chcp 65001 > $null } catch {}",
+    "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+    `$Host.UI.RawUI.WindowTitle = ${powerShellQuote(title)}`,
+    `& ${viewerArgs.map(powerShellQuote).join(" ")}`,
+  ].join("\n"));
+  const seenShells = new Set<string>();
+  const candidates: WindowsForegroundLaunch[] = [];
+  for (const launcherPowerShell of shells) {
+    if (!launcherPowerShell) continue;
+    const key = launcherPowerShell.toLowerCase();
+    if (seenShells.has(key)) continue;
+    seenShells.add(key);
+
+    if (terminal) {
+      candidates.push({
+        launcherPowerShell,
+        command: terminal,
+        args: ["-w", "new", "new-tab", "--title", title, "--", launcherPowerShell, ...args],
+      });
+    }
+    candidates.push({ launcherPowerShell, command: launcherPowerShell, args });
+  }
+  return candidates;
+}
+
 export async function defaultForegroundLauncher(spec: ForegroundLaunchSpec, env = process.env): Promise<boolean> {
   if (!canLaunchForegroundTerminal(env)) return false;
-  const viewerArgs = [spec.nodePath, spec.viewerScriptPath, spec.handshakePath];
   try {
     if (process.platform === "win32") {
-      const system32 = path.join(env.SystemRoot || "C:\\Windows", "System32");
-      const nativePowerShell = path.join(system32, "WindowsPowerShell", "v1.0", "powershell.exe");
-      const powershell = fs.existsSync(nativePowerShell) ? nativePowerShell
-        : findOnAbsolutePath(["pwsh.exe", "powershell.exe"], env)[0];
-      if (!powershell) return false;
-
-      const script = [
-        "try { chcp 65001 > $null } catch {}",
-        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
-        "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
-        `$Host.UI.RawUI.WindowTitle = ${powerShellQuote(spec.title)}`,
-        `& ${viewerArgs.map(powerShellQuote).join(" ")}`,
-      ].join("\n");
-      const conhost = path.join(system32, "conhost.exe");
-      const useConhost = fs.existsSync(conhost);
-      const command = useConhost ? conhost : powershell;
-      const args = useConhost ? [powershell, ...powerShellArgs(script)] : powerShellArgs(script);
-      // Node's ignored Windows stdio still passes valid handles to conhost, which selects its VT pipe mode.
+      const candidates = planWindowsForegroundLaunches(spec, env);
       // Shell execution starts the console independently with its own input and output handles.
-      const launch = [
-        "$ErrorActionPreference = 'Stop'",
-        "$startInfo = [System.Diagnostics.ProcessStartInfo]::new()",
-        `$startInfo.FileName = ${powerShellQuote(command)}`,
-        `$startInfo.Arguments = ${powerShellQuote(args.map((arg) => '"' + arg + '"').join(" "))}`,
-        "$startInfo.UseShellExecute = $true",
-        "[void][System.Diagnostics.Process]::Start($startInfo)",
-      ].join("\n");
-      await execFileAsync(powershell, powerShellArgs(launch), { windowsHide: true, env, timeout: 5000 });
-      return true;
+      for (const { launcherPowerShell, command, args } of candidates) {
+        const launch = [
+          "$ErrorActionPreference = 'Stop'",
+          "$startInfo = [System.Diagnostics.ProcessStartInfo]::new()",
+          `$startInfo.FileName = ${powerShellQuote(command)}`,
+          `$startInfo.Arguments = ${powerShellQuote(formatWindowsArguments(args))}`,
+          "$startInfo.UseShellExecute = $true",
+          "$proc = [System.Diagnostics.Process]::Start($startInfo)",
+          "if ($proc) {",
+          "  try {",
+          "    if ($proc.WaitForExit(300) -and $proc.ExitCode -ne 0) { exit $proc.ExitCode }",
+          "  } finally {",
+          "    $proc.Dispose()",
+          "  }",
+          "}",
+        ].join("\n");
+        try {
+          await execFileAsync(launcherPowerShell, powerShellArgs(launch), { windowsHide: true, env, timeout: 5000 });
+          return true;
+        } catch {
+          // Try the next terminal when shell execution fails.
+        }
+      }
+      return false;
     }
 
+    const viewerArgs = [spec.nodePath, spec.viewerScriptPath, spec.handshakePath];
     const quotedCommand = viewerArgs.map((arg) => "'" + arg.replace(/'/g, "'\\''") + "'").join(" ");
     if (process.platform === "darwin") {
       const command = `${quotedCommand}; exit`.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
@@ -128,7 +211,7 @@ export interface ViewerHandshake {
   autoCloseDelaySeconds: number;
 }
 
-type LineKind = "header" | "session" | "agent" | "command" | "files" | "error" | "rate_limit";
+type LineKind = "header" | "session" | "agent" | "command" | "command_error" | "files" | "error" | "rate_limit";
 type Completion = Pick<CompletedTaskSummary,
   "status" | "elapsed_ms" | "token_usage" | "changed_files" | "final_message" | "log_path" | "error">;
 
@@ -166,6 +249,11 @@ const SEND_TIMEOUT_MS = 2_000;
 
 function encodeFrame(frame: ViewerFrame): string {
   return JSON.stringify(frame) + "\n";
+}
+
+function formatCommandSummary(command: string, maxLen = 220): string {
+  const summary = command.replace(/\s+/g, " ").trim();
+  return summary.length > maxLen ? summary.slice(0, maxLen - 1) + "…" : summary;
 }
 
 export class ForegroundSession {
@@ -244,7 +332,7 @@ export class ForegroundSession {
     if (!item) return;
 
     if (event.type === "item.started" && item.type === "command_execution" && typeof item.command === "string") {
-      this.line("command", `[Cmd] ${item.command}`);
+      this.line("command", `[Cmd] ${formatCommandSummary(item.command)}`);
     }
     if (event.type !== "item.completed") return;
     if (item.type === "agent_message") {
@@ -252,11 +340,13 @@ export class ForegroundSession {
       if (message.trim()) this.line("agent", `[Codex]\n${message}`, message);
     } else if (item.type === "command_execution" && typeof item.command === "string") {
       const code = asOptionalNumber(item.exit_code);
+      const failed = code !== undefined && code !== 0;
       const output = [item.aggregated_output, item.output, item.stderr, item.stdout]
         .find((value): value is string => typeof value === "string" && Boolean(value.trim()))?.trim();
-      const tail = code !== undefined && code !== 0 && output
+      const tail = failed && output
         ? `\n${output.length > 600 ? "…" + output.slice(-599) : output}` : "";
-      this.line("command", `[Cmd exit=${code ?? "?"}] ${item.command}${tail}`);
+      this.line(failed ? "command_error" : "command",
+        `[Cmd exit=${code ?? "?"}] ${formatCommandSummary(item.command)}${tail}`);
     } else if (item.type === "file_change") {
       const paths = extractChangedPaths(item);
       if (paths.length) this.line("files", `[Files] ${paths.join(", ")}`);

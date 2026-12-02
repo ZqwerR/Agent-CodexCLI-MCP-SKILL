@@ -112,7 +112,10 @@ if (args[0] === "queue") {
         fs.writeFileSync("main-checkout.txt", "outside the managed worktree");
         emit({ type: "turn.completed", usage: {} });
         break;
-      case "VIEWER":
+      case "VIEWER": {
+        const longCommand = `run\t\tchecks\r\non ${"folder/".repeat(40)}report.txt`;
+        emit({ type: "item.started", item: { type: "command_execution", command: longCommand } });
+        emit({ type: "item.completed", item: { type: "command_execution", command: longCommand, exit_code: 0 } });
         emit({ type: "item.started", item: { type: "command_execution", command: "check files" } });
         emit({ type: "item.completed", item: {
           type: "command_execution", command: "check files", exit_code: 2, aggregated_output: "command failed",
@@ -124,6 +127,7 @@ if (args[0] === "queue") {
         fs.writeFileSync(args[args.indexOf("-o") + 1], "Viewer finished");
         emit({ type: "turn.completed", usage: { input_tokens: 7, output_tokens: 3 } });
         break;
+      }
       default:
         process.stderr.write("WARN rate-limit telemetry is disabled\n");
         message("Earlier assistant text");

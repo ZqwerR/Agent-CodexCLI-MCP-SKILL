@@ -5,9 +5,33 @@ import { createInterface, type Interface } from "node:readline";
 import { stripVTControlCharacters } from "node:util";
 import type { ViewerFrame, ViewerHandshake } from "./foreground.js";
 
-const colors: Record<Extract<ViewerFrame, { type: "line" }>["kind"], number> = {
-  header: 36, session: 36, agent: 32, command: 34, files: 35, error: 31, rate_limit: 33,
+type LineFrame = Extract<ViewerFrame, { type: "line" }>;
+
+const colors: Record<LineFrame["kind"], number | string> = {
+  header: 36, session: 90, agent: "1;32", command: 90, command_error: 93, files: 35, error: 91, rate_limit: 93,
 };
+
+function sanitizeText(text: string): string {
+  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+function colorize(text: string, color: number | string = 36): string {
+  return process.stdout.isTTY && process.env.NO_COLOR === undefined
+    ? `\x1b[${color}m${text}\x1b[0m` : text;
+}
+
+function formatLine({ kind, text }: LineFrame): string {
+  const safeText = sanitizeText(text);
+  if (kind === "agent" || kind === "command_error") {
+    const prefix = kind === "agent" ? "\n" : "";
+    const newline = safeText.indexOf("\n");
+    if (newline === -1) return prefix + colorize(safeText, colors[kind]);
+    const heading = colorize(safeText.slice(0, newline), colors[kind]);
+    const body = safeText.slice(newline + 1);
+    return prefix + heading + "\n" + (kind === "command_error" ? colorize(body, 91) : body);
+  }
+  return colorize(safeText, colors[kind]) + (kind === "header" ? "\n" : "");
+}
 
 async function main(): Promise<void> {
   const handshakePath = process.argv[2];
@@ -48,11 +72,8 @@ async function main(): Promise<void> {
   socket.once("close", () => frames.close());
   process.stdout.on("error", () => exit());
 
-  async function print(text: string, color = 36): Promise<void> {
-    const safeText = stripVTControlCharacters(text).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
-    const formatted = process.stdout.isTTY && process.env.NO_COLOR === undefined
-      ? `\x1b[${color}m${safeText}\x1b[0m` : safeText;
-    if (!process.stdout.write(formatted + "\n")) {
+  async function print(text: string): Promise<void> {
+    if (!process.stdout.write(text + "\n")) {
       frames.pause();
       await once(process.stdout, "drain", { signal: shutdown.signal });
       frames.resume();
@@ -71,22 +92,22 @@ async function main(): Promise<void> {
         return;
       }
       if (frame.type === "line") {
-        await print(frame.text, colors[frame.kind]);
+        await print(formatLine(frame));
         continue;
       }
       if (frame.type !== "done") continue;
       frames.close();
       socket.destroy();
-      await print("\n" + frame.summary, frame.status === "completed" ? 32 : 33);
+      await print("\n" + colorize(sanitizeText(frame.summary), frame.status === "completed" ? 32 : 33));
       if (shutdown.signal.aborted) return;
 
       if (frame.autoClose) {
         if (frame.autoCloseDelaySeconds <= 0) return;
-        await print(`Auto-closing in ${frame.autoCloseDelaySeconds}s...`);
+        await print(colorize(sanitizeText(`Auto-closing in ${frame.autoCloseDelaySeconds}s...`)));
         if (shutdown.signal.aborted) return;
         closeTimer = setTimeout(exit, frame.autoCloseDelaySeconds * 1000);
       } else {
-        await print("Task finished. Press Enter or close this window to exit.");
+        await print(colorize("Task finished. Press Enter or close this window to exit."));
       }
 
       if (!shutdown.signal.aborted && !process.stdin.readableEnded && !process.stdin.destroyed) {

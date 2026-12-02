@@ -93,7 +93,7 @@ Antigravity uses a **180-second (3m0s)** default per-call MCP timeout and expose
 
 ## Foreground Live Terminal Viewer & Toggle
 
-`codex_run`, `codex_review`, and interrupt-mode `codex_steer` can open a separate terminal with live task output. On Windows the launcher prioritizes native PowerShell via `conhost.exe` and does not require Windows Terminal. macOS uses Terminal, and Linux auto-detects a supported terminal emulator. In CI, headless sessions, or when launch fails, the task continues in the background.
+`codex_run`, `codex_review`, and interrupt-mode `codex_steer` can open a separate terminal with live task output. On Windows, the launcher tries Windows Terminal (`wt.exe`) first to open a new window running PowerShell, preferring `pwsh.exe` over `powershell.exe`. If Windows Terminal is unavailable or fails to launch, it starts PowerShell directly in the system's default terminal. macOS uses Terminal, and Linux auto-detects a supported terminal emulator. In CI, headless sessions, or when launch fails, the task continues in the background.
 
 Pass `foreground: false` for a background run or `foreground: true` to request the viewer for a single call. The viewer stays open after completion by default. Enable auto-close and set its delay in the wizard or with the environment variables below. On macOS, `foregroundAutoClose` exits the viewer and shell. Terminal.app closes the window according to the profile’s “When the shell exits” setting. Once the viewer connects, manually closing it during a run cancels the task by default. Set `CODEX_FOREGROUND_CLOSE_CANCELS_TASK=0` to let the task continue when the viewer closes.
 

@@ -19,7 +19,10 @@ const {
   findOnAbsolutePath, getPackageVersion, loadConfig, parseBooleanSetting, readUserConfigFile,
   resolveCodexInvocation, resolveConfigPath, resolveGitExecutable, writeUserConfigFile,
 } = await fromDist("config.js");
-const { canLaunchForegroundTerminal, defaultForegroundLauncher, ForegroundSession } = await fromDist("foreground.js");
+const {
+  canLaunchForegroundTerminal, defaultForegroundLauncher, ForegroundSession, formatWindowsArguments,
+  planWindowsForegroundLaunches,
+} = await fromDist("foreground.js");
 const { detectRateLimit, validatePromptNoResetCard } = await fromDist("guards.js");
 const { CodexEventAccumulator } = await fromDist("jsonl.js");
 const { captureGitSnapshot, collectGitSummary, findGitRoot } = await fromDist("git.js");
@@ -91,11 +94,11 @@ function assertTreeExited(output) {
   assertExited(Number(pids[2]));
 }
 
-function viewerLauncher(t, nodeArgs = []) {
+function viewerLauncher(t, nodeArgs = [], env = process.env) {
   const viewers = [];
   const launch = ({ nodePath, viewerScriptPath, handshakePath }) => {
     const child = spawn(nodePath, [...nodeArgs, viewerScriptPath, handshakePath], {
-      windowsHide: true, stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true, stdio: ["pipe", "pipe", "pipe"], env,
     });
     const viewer = { child, handshakePath, output: "", stderr: "", closed: false, close: once(child, "close") };
     child.stdout.setEncoding("utf8").on("data", (chunk) => { viewer.output += chunk; });
@@ -509,18 +512,84 @@ test("foreground viewer displays live events and exits immediately after complet
   assert.match(viewer.output, /\[Session\] session-test/);
   assert.match(viewer.output, /\[Cmd\] check files/);
   assert.match(viewer.output, /\[Cmd exit=2\] check files\r?\ncommand failed/);
+  const fullCommand = `run\t\tchecks\r\non ${"folder/".repeat(40)}report.txt`;
+  const abbreviated = (`run checks on ${"folder/".repeat(40)}`).slice(0, 219) + "…";
+  const commandLines = viewer.output.split("\n").filter((line) => line.includes("run checks"));
+  assert.deepEqual(commandLines, [`[Cmd] ${abbreviated}`, `[Cmd exit=0] ${abbreviated}`]);
   assert.match(viewer.output, /\[Files\] notes\.txt/);
   assert.match(viewer.output, /\[Codex\]\r?\nViewer progress/);
   assert.doesNotMatch(viewer.output, /unrecognized configuration settings/);
   fs.writeFileSync(path.join(dir, "conversation-viewer-finish"), "");
   const finished = await tasks.waitForTask(started.task_id, 12);
   assert.equal(finished.status, "completed", finished.error);
+  const log = fs.readFileSync(finished.log_path, "utf8");
+  assert.equal(log.split(JSON.stringify(fullCommand)).length - 1, 2);
   assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
   assert.match(viewer.output, /Status: completed\r?\nElapsed: .*s\r?\nTokens: input 7, output 3/);
   assert.match(viewer.output, /Changed files: notes\.txt\r?\nLog path: /);
   assert.equal(viewer.output.match(/Viewer finished/g)?.length, 1);
   assert.doesNotMatch(viewer.output, /Final message:/);
   assertExited(viewer.child.pid);
+});
+
+test("viewer formats TTY output, honors NO_COLOR, and sanitizes plain and colored output", { timeout: 15000 }, async (t) => {
+  const dir = scratch(t);
+  const preload = path.join(dir, "tty.cjs");
+  fs.writeFileSync(preload, "Object.defineProperty(process.stdout, 'isTTY', { value: true });\n");
+  const env = { ...process.env };
+  delete env.NO_COLOR;
+
+  async function render(id, nodeArgs, viewerEnv) {
+    const handshakePath = path.join(dir, `${id}.json`);
+    const session = await ForegroundSession.start({
+      handshakePath, title: "Regression", autoClose: true, autoCloseDelaySeconds: 0, onEarlyClose() {},
+    });
+    cleanup(t, () => session.close());
+    session.writeHeader({ id: "palette", cwd: dir, mode: "exec" });
+    session.handleJsonlEvent({ event: { type: "thread.started" }, sessionId: "viewer-test", rateLimited: false });
+    const item = (type, properties, eventType = "item.completed") => session.handleJsonlEvent({
+      event: { type: eventType, item: { type, ...properties } }, rateLimited: false,
+    });
+    item("command_execution", { command: "checking" }, "item.started");
+    item("command_execution", { command: "pass", exit_code: 0, aggregated_output: "hidden success output" });
+    item("command_execution", { command: "unknown", aggregated_output: "hidden unknown output" });
+    item("command_execution", { command: "fail", exit_code: 2, stderr: "failed\x1b[2J\ntry again\x07" });
+    item("command_execution", { command: "fail silently", exit_code: 1 });
+    item("file_change", { changes: [{ path: "notes.txt" }] });
+    item("error", { message: "Something went wrong" });
+    session.handleStderrLine("Quota exhausted");
+    item("agent_message", { text: "\x1b[34mDefault foreground\x1b[0m\nSecond line" });
+    void session.finish({ status: "completed", elapsed_ms: 100, log_path: "viewer.log" });
+
+    const { launch, viewers } = viewerLauncher(t, nodeArgs, viewerEnv);
+    await launch({ handshakePath, nodePath: process.execPath, viewerScriptPath: path.join(project, "dist", "viewer.js") });
+    const viewer = viewers[0];
+    assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+    return viewer.output;
+  }
+
+  const tty = await render("tty", ["--require", preload], env);
+  assert.match(tty, /^\x1b\[36mTask: palette\n/);
+  const styledLines = [
+    "Prompt: (none)\x1b[0m", "",
+    "\x1b[90m[Session] viewer-test\x1b[0m",
+    "\x1b[90m[Cmd] checking\x1b[0m",
+    "\x1b[90m[Cmd exit=0] pass\x1b[0m",
+    "\x1b[90m[Cmd exit=?] unknown\x1b[0m",
+    "\x1b[93m[Cmd exit=2] fail\x1b[0m",
+    "\x1b[91mfailed", "try again\x1b[0m",
+    "\x1b[93m[Cmd exit=1] fail silently\x1b[0m",
+    "\x1b[35m[Files] notes.txt\x1b[0m",
+    "\x1b[91m[Error] Something went wrong\x1b[0m",
+    "\x1b[93m[Rate limit] Quota exhausted\x1b[0m", "",
+    "\x1b[1;32m[Codex]\x1b[0m", "Default foreground", "Second line", "",
+    "\x1b[32m── Codex task finished ──", "Status: completed",
+  ];
+  assert.ok(tty.includes(styledLines.join("\n")), JSON.stringify(tty));
+  const plain = tty.replace(/\x1b\[[\d;]+m/g, "");
+  assert.doesNotMatch(plain, /[\x07\x1b]/);
+  assert.equal(await render("no-color", ["--require", preload], { ...env, NO_COLOR: "" }), plain);
+  assert.equal(await render("non-tty", [], env), plain);
 });
 
 test("a window close cancels the entire Codex process tree by default", { timeout: 20000 }, async (t) => {
@@ -746,6 +815,154 @@ test("fast tasks publish completion before viewer connection and shutdown closes
   cleanup(t, () => probe.destroy());
   const [error] = await once(probe, "error");
   assert.equal(error.code, "ECONNREFUSED");
+});
+
+const windowsLaunchSpec = {
+  nodePath: "C:\\Program Files\\nodejs\\node.exe",
+  viewerScriptPath: "C:\\Test\\viewer.js",
+  handshakePath: "C:\\Test\\viewer.json",
+  title: "Codex task",
+};
+
+test("Windows plans Windows Terminal and direct launches for each available shell in priority order", () => {
+  const terminal = "C:\\Terminal\\wt.exe";
+  const shell = "C:\\Program Files\\PowerShell\\7\\pwsh.exe";
+  const legacy = "C:\\Legacy\\powershell.exe";
+  const system = "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const localAppData = "C:\\Users\\Test\\AppData\\Local";
+  const files = new Set([
+    terminal, shell, legacy, system, "C:\\Windows\\System32\\conhost.exe",
+    path.win32.join(localAppData, "Microsoft", "WindowsApps", "wt.exe"),
+  ]);
+  const candidates = planWindowsForegroundLaunches(windowsLaunchSpec, {
+    PATH: 'C:\\Legacy; "C:\\Program Files\\PowerShell\\7" ;C:\\Terminal',
+    LOCALAPPDATA: localAppData,
+  }, (candidate) => files.has(candidate));
+
+  assert.deepEqual(candidates.map(({ launcherPowerShell, command }) => [launcherPowerShell, command]), [
+    [shell, terminal], [shell, shell], [legacy, terminal], [legacy, legacy], [system, terminal], [system, system],
+  ]);
+  const direct = candidates[1];
+  assert.deepEqual(direct.args.slice(0, -1), ["-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-EncodedCommand"]);
+  for (const { launcherPowerShell, args } of candidates.filter(({ command }) => command === terminal)) {
+    assert.deepEqual(args, ["-w", "new", "new-tab", "--title", "Codex task", "--", launcherPowerShell, ...direct.args]);
+  }
+  const script = Buffer.from(direct.args.at(-1), "base64").toString("utf16le");
+  assert.ok(script.includes("& 'C:\\Program Files\\nodejs\\node.exe' 'C:\\Test\\viewer.js' 'C:\\Test\\viewer.json'"));
+});
+
+test("Windows plans the WindowsApps wt alias and System32 PowerShell when PATH has neither", () => {
+  const localAppData = "D:\\Test User\\AppData\\Local";
+  const terminal = localAppData + "\\Microsoft\\WindowsApps\\wt.exe";
+  const systemRoot = "D:\\OS";
+  const shell = systemRoot + "\\System32\\WindowsPowerShell\\v1.0\\powershell.exe";
+  const checked = [];
+  const candidates = planWindowsForegroundLaunches(windowsLaunchSpec, {
+    Path: ".;bin;C:relative;\\drive-relative;D:\\Tools", LOCALAPPDATA: localAppData, SystemRoot: systemRoot,
+  }, (candidate) => {
+    checked.push(candidate);
+    return candidate === terminal || candidate === shell;
+  });
+
+  assert.deepEqual(candidates.map(({ command }) => command), [terminal, shell]);
+  assert.ok(candidates.every(({ launcherPowerShell }) => launcherPowerShell === shell));
+  assert.deepEqual(checked, ["D:\\Tools\\pwsh.exe", "D:\\Tools\\powershell.exe", shell, "D:\\Tools\\wt.exe", terminal]);
+});
+
+test("Windows deduplicates PowerShell paths case-insensitively and plans direct launches without Windows Terminal", () => {
+  const pathDir = "c:\\windows\\system32\\windowspowershell\\v1.0";
+  const shell = pathDir + "\\powershell.exe";
+  const candidates = planWindowsForegroundLaunches(windowsLaunchSpec, {
+    PATH: pathDir, LOCALAPPDATA: "C:\\Test\\Local",
+  }, (candidate) => candidate.toLowerCase() === shell);
+
+  assert.deepEqual(candidates.map(({ launcherPowerShell, command }) => [launcherPowerShell, command]), [[shell, shell]]);
+  assert.deepEqual(planWindowsForegroundLaunches(windowsLaunchSpec, {}, () => false), []);
+});
+
+test("Windows discovery rejects executable-named directories and accepts app execution aliases", (t) => {
+  const localAppData = "C:\\Test\\Local";
+  const terminal = localAppData + "\\Microsoft\\WindowsApps\\wt.exe";
+  const shell = "C:\\Tools\\powershell.exe";
+  const directories = new Set(["C:\\Tools\\pwsh.exe", "C:\\Tools\\wt.exe"]);
+  t.mock.method(fs, "lstatSync", (candidate) => {
+    if (candidate === terminal || candidate === shell || directories.has(candidate)) {
+      return { isDirectory: () => directories.has(candidate), isSymbolicLink: () => candidate === terminal };
+    }
+    throw Object.assign(new Error("Missing test path"), { code: "ENOENT" });
+  });
+  const accessed = [];
+  t.mock.method(fs, "accessSync", (candidate) => {
+    accessed.push(candidate);
+  });
+
+  const candidates = planWindowsForegroundLaunches(windowsLaunchSpec, { PATH: "C:\\Tools", LOCALAPPDATA: localAppData });
+  assert.deepEqual(candidates.map(({ command }) => command), [terminal, shell]);
+  assert.deepEqual(accessed, [shell, terminal]);
+});
+
+test("Windows sanitizes the Terminal title and quotes arguments with quotes and backslashes", () => {
+  const candidates = planWindowsForegroundLaunches(
+    { ...windowsLaunchSpec, title: 'Build;\r\nnext-tab\t\x00\x7f\u0085"quoted"' },
+    { PATH: "C:\\Tools" },
+    (candidate) => ["C:\\Tools\\wt.exe", "C:\\Tools\\pwsh.exe"].includes(candidate),
+  );
+  const terminalArgs = candidates[0].args;
+  assert.deepEqual(terminalArgs.slice(3, 6), ["--title", 'Build next-tab "quoted"', "--"]);
+  assert.equal(formatWindowsArguments(terminalArgs.slice(3, 6)), String.raw`--title "Build next-tab \"quoted\"" --`);
+  assert.equal(
+    formatWindowsArguments(["", "plain", "two words", 'say "hello"', 'left\\"right', "C:\\path with space\\", "C:\\plain\\"]),
+    String.raw`"" plain "two words" "say \"hello\"" "left\\\"right" "C:\path with space\\"` + " C:\\plain\\",
+  );
+});
+
+test("Windows retries a failed terminal launch and switches both shells when pwsh cannot start", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const dir = scratch(t);
+  const [pwsh, powershell, terminal] = ["pwsh.exe", "powershell.exe", "wt.exe"].map((name) => path.join(dir, name));
+  for (const executable of [pwsh, powershell, terminal]) fs.writeFileSync(executable, "");
+  const env = { PATH: dir, SystemRoot: dir };
+  const attempts = [];
+  const results = [];
+  const nodeChild = createRequire(import.meta.url)("node:child_process");
+  const originalExecFile = nodeChild.execFile;
+  nodeChild.execFile = (file, args, options, callback) => {
+    attempts.push({ file, windowsHide: options.windowsHide, script: Buffer.from(args.at(-1), "base64").toString("utf16le") });
+    callback(results.shift() ?? null, "", "");
+  };
+  syncBuiltinESMExports();
+
+  try {
+    const module = pathToFileURL(path.join(project, "dist", "foreground.js"));
+    module.searchParams.set("mock", "windows-launcher");
+    const { defaultForegroundLauncher: launch } = await import(module.href);
+    const psEscape = (value) => value.replace(/['\u2018-\u201b]/g, "$&$&");
+    const fileAssignment = (file) => "$startInfo.FileName = '" + psEscape(file) + "'";
+    const immediateExit = Object.assign(new Error("Terminal exited with code 2"), { code: 2 });
+    results.push(immediateExit);
+    assert.equal(await launch(windowsLaunchSpec, env), true);
+    assert.deepEqual(attempts.map(({ file }) => file), [pwsh, pwsh]);
+    assert.ok(attempts[0].script.includes(fileAssignment(terminal)));
+    assert.ok(attempts[1].script.includes(fileAssignment(pwsh)));
+    assert.ok(attempts[0].windowsHide);
+    assert.match(attempts[0].script, /\$startInfo\.UseShellExecute = \$true/);
+    assert.match(attempts[0].script, /\$proc = \[System\.Diagnostics\.Process\]::Start\(\$startInfo\)/);
+    assert.match(attempts[0].script, /\$proc\.WaitForExit\(300\) -and \$proc\.ExitCode -ne 0\) \{ exit \$proc\.ExitCode \}/);
+    assert.match(attempts[0].script, /finally \{\n\s+\$proc\.Dispose\(\)/);
+
+    attempts.length = 0;
+    const brokenShell = Object.assign(new Error("pwsh could not start"), { code: "ENOENT" });
+    results.push(brokenShell, brokenShell, immediateExit);
+    assert.equal(await launch(windowsLaunchSpec, env), true);
+    assert.deepEqual(attempts.map(({ file }) => file), [pwsh, pwsh, powershell, powershell]);
+    assert.ok(attempts[2].script.includes(fileAssignment(terminal)));
+    assert.ok(attempts[2].script.includes(psEscape(formatWindowsArguments([powershell]) + " -NoLogo")));
+    assert.ok(attempts[3].script.includes(fileAssignment(powershell)));
+  } finally {
+    nodeChild.execFile = originalExecFile;
+    syncBuiltinESMExports();
+  }
 });
 
 test("Linux terminal launch retries after immediate failure and accepts a launcher that exits cleanly", {
