@@ -667,44 +667,79 @@ test("the viewer waits for stdout drain before writing more frames and exits cle
   const dir = scratch(t);
   const preload = path.join(dir, "stdout.cjs");
   fs.writeFileSync(preload, `
+    const readline = require('node:readline');
+    const createInterface = readline.createInterface;
+    let frames;
+    let socket;
+    readline.createInterface = (options) => {
+      const reader = createInterface(options);
+      if (frames) return reader;
+      frames = reader;
+      socket = options.input;
+      let closed = false;
+      reader.once('close', () => { closed = true; });
+      // Catch calls after close even on Node versions that tolerate them.
+      for (const method of ['pause', 'resume']) {
+        const original = reader[method].bind(reader);
+        reader[method] = () => {
+          if (closed) throw new Error('readline.' + method + '() after close');
+          return original();
+        };
+      }
+      return reader;
+    };
+    require('node:module').syncBuiltinESMExports();
+
     const stdout = process.stdout;
     const write = stdout.write.bind(stdout);
     let waiting = false;
     stdout.write = (text) => {
       if (waiting) throw new Error('Wrote before stdout drained');
       const result = write(text);
-      if (text.includes('Task:')) {
-        waiting = true;
+      const summary = text.includes('Log path: summary-drain.log');
+      if (!summary && (!text.includes('Task:') || text.includes('Task: summary-drain'))) return result;
+
+      waiting = true;
+      const drain = () => {
+        waiting = false;
+        stdout.emit('drain');
+      };
+      if (text.includes('socket-close-during-drain')) {
+        frames.once('close', drain);
+        setImmediate(() => socket.destroy());
+      } else if (text.includes('broken-pipe')) {
         setImmediate(() => {
-          waiting = false;
-          if (text.includes('broken-pipe')) {
-            stdout.emit('error', Object.assign(new Error('Broken pipe'), { code: 'EPIPE' }));
-          } else {
-            stdout.emit('drain');
-          }
+          stdout.emit('error', Object.assign(new Error('Broken pipe'), { code: 'EPIPE' }));
         });
-        return false;
+      } else {
+        setImmediate(drain);
       }
-      return result;
+      return false;
     };
   `);
-  const { launch, viewers } = viewerLauncher(t, ["--require", preload]);
-  for (const id of ["slow-stdout", "broken-pipe"]) {
-    const handshakePath = path.join(dir, `${id}.json`);
-    const session = await ForegroundSession.start({
-      handshakePath, title: "Regression", autoClose: true, autoCloseDelaySeconds: 0, onEarlyClose() {},
+  for (const id of ["slow-stdout", "socket-close-during-drain", "summary-drain", "broken-pipe"]) {
+    await t.test(id, async (t) => {
+      const handshakePath = path.join(dir, `${id}.json`);
+      const session = await ForegroundSession.start({
+        handshakePath, title: "Regression", autoClose: id !== "summary-drain", autoCloseDelaySeconds: 0, onEarlyClose() {},
+      });
+      cleanup(t, () => session.close());
+      session.writeHeader({ id, cwd: dir, mode: "exec" });
+      const completes = id === "slow-stdout" || id === "summary-drain";
+      if (completes) {
+        session.handleJsonlEvent({ event: { type: "thread.started" }, sessionId: "viewer-test", rateLimited: false });
+      }
+      const { launch, viewers } = viewerLauncher(t, ["--require", preload]);
+      await launch({ handshakePath, nodePath: process.execPath, viewerScriptPath: path.join(project, "dist", "viewer.js") });
+      const viewer = viewers[0];
+      if (id === "slow-stdout") await until(() => viewer.output.includes("[Session] viewer-test"));
+      if (completes) void session.finish({ status: "completed", elapsed_ms: 100, log_path: `${id}.log` });
+      if (id === "summary-drain") viewer.child.stdin.end("\n");
+      assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
+      assert.match(viewer.output, new RegExp(`Task: ${id}`));
+      if (completes) assert.match(viewer.output, /\[Session\] viewer-test[\s\S]*Status: completed/);
+      if (id === "summary-drain") assert.match(viewer.output, /Status: completed[\s\S]*Press Enter/);
     });
-    cleanup(t, () => session.close());
-    session.writeHeader({ id, cwd: dir, mode: "exec" });
-    if (id === "slow-stdout") {
-      session.handleJsonlEvent({ event: { type: "thread.started" }, sessionId: "viewer-test", rateLimited: false });
-      void session.finish({ status: "completed", elapsed_ms: 100, log_path: "viewer.log" });
-    }
-    await launch({ handshakePath, nodePath: process.execPath, viewerScriptPath: path.join(project, "dist", "viewer.js") });
-    const viewer = viewers.at(-1);
-    assert.deepEqual(await viewer.close, [0, null], viewer.stderr);
-    assert.match(viewer.output, new RegExp(`Task: ${id}`));
-    if (id === "slow-stdout") assert.match(viewer.output, /\[Session\] viewer-test[\s\S]*Status: completed/);
   }
 });
 

@@ -47,6 +47,8 @@ async function main(): Promise<void> {
     socket.write(JSON.stringify({ type: "auth", token }) + "\n");
   });
   const frames = createInterface({ input: socket, crlfDelay: Infinity });
+  let framesClosed = false;
+  frames.once("close", () => { framesClosed = true; });
   const shutdown = new AbortController();
   let input: Interface | undefined;
   let closeTimer: NodeJS.Timeout | undefined;
@@ -74,9 +76,9 @@ async function main(): Promise<void> {
 
   async function print(text: string): Promise<void> {
     if (!process.stdout.write(text + "\n")) {
-      frames.pause();
+      if (!framesClosed) frames.pause();
       await once(process.stdout, "drain", { signal: shutdown.signal });
-      frames.resume();
+      if (!framesClosed) frames.resume();
     }
   }
 
